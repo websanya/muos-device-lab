@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "muos-device-lab"
-version = "0.1.0"
+version = "0.1.1"
 description = "Remote E2E QA harness for muOS Linux handhelds over SSH, evemu-event, and screen.sh"
 readme = "README.md"
 license = {text = "MIT"}

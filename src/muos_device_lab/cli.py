@@ -21,40 +21,47 @@ EXIT_FAILURE = 1
 EXIT_USAGE = 2
 
 
-def _common_parser() -> argparse.ArgumentParser:
+def _common_parser(*, suppress_defaults: bool = False) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(add_help=False)
+    d_host = argparse.SUPPRESS if suppress_defaults else os.environ.get("MUOS_LAB_HOST")
+    d_user = argparse.SUPPRESS if suppress_defaults else "root"
+    d_port = argparse.SUPPRESS if suppress_defaults else 22
+    d_key = argparse.SUPPRESS if suppress_defaults else None
+    d_prof = argparse.SUPPRESS if suppress_defaults else "rg40xx-h"
+    d_time = argparse.SUPPRESS if suppress_defaults else 30
     parser.add_argument(
         "--host",
-        default=os.environ.get("MUOS_LAB_HOST"),
+        default=d_host,
         help="device hostname or IP (or set MUOS_LAB_HOST)",
     )
-    parser.add_argument("--user", default="root", help="SSH user (default: root)")
-    parser.add_argument("--port", type=int, default=22, help="SSH port (default: 22)")
-    parser.add_argument("--key", help="path to SSH private key (optional)")
+    parser.add_argument("--user", default=d_user, help="SSH user (default: root)")
+    parser.add_argument("--port", type=int, default=d_port, help="SSH port (default: 22)")
+    parser.add_argument("--key", default=d_key, help="path to SSH private key (optional)")
     parser.add_argument(
         "--profile",
-        default="rg40xx-h",
+        default=d_prof,
         help="device profile name or path to a custom JSON profile (default: rg40xx-h)",
     )
     parser.add_argument(
-        "--timeout", type=int, default=30, help="per-command timeout in seconds"
+        "--timeout", type=int, default=d_time, help="per-command timeout in seconds"
     )
     return parser
 
 
 def build_parser() -> argparse.ArgumentParser:
-    common = _common_parser()
+    common_root = _common_parser(suppress_defaults=False)
+    common_sub = _common_parser(suppress_defaults=True)
     parser = argparse.ArgumentParser(
         prog="muos-device-lab",
         description=(
             "Remote E2E QA harness for muOS Linux handhelds "
             "(SSH + evemu-event + screen.sh)."
         ),
-        parents=[common],
+        parents=[common_root],
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    prof_cmd = sub.add_parser("profiles", parents=[common], help="list built-in device profiles")
+    prof_cmd = sub.add_parser("profiles", parents=[common_sub], help="list built-in device profiles")
     prof_cmd.add_argument(
         "--json",
         action="store_true",
@@ -63,19 +70,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub.add_parser(
         "doctor",
-        parents=[common],
+        parents=[common_sub],
         help="check SSH reachability and device prerequisites",
     )
 
-    press = sub.add_parser("press", parents=[common], help="press one logical button")
+    press = sub.add_parser("press", parents=[common_sub], help="press one logical button")
     press.add_argument("button", help="logical button name, e.g. A, UP, START")
 
     combo = sub.add_parser(
-        "combo", parents=[common], help="press buttons simultaneously"
+        "combo", parents=[common_sub], help="press buttons simultaneously"
     )
     combo.add_argument("buttons", nargs="+", help="logical button names")
 
-    shot = sub.add_parser("screenshot", parents=[common], help="grab a screenshot")
+    shot = sub.add_parser("screenshot", parents=[common_sub], help="grab a screenshot")
     shot.add_argument(
         "output",
         nargs="?",
@@ -83,7 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="local output path (default: muos-screenshot.png)",
     )
 
-    run = sub.add_parser("run", parents=[common], help="run a JSON scenario file")
+    run = sub.add_parser("run", parents=[common_sub], help="run a JSON scenario file")
     run.add_argument("scenario", help="path to scenario JSON")
     run.add_argument(
         "--json",
@@ -187,8 +194,11 @@ def cmd_press(args: argparse.Namespace) -> int:
         profile = _resolve_profile(args.profile)
         client = _client_from_args(args)
         result = client.send_evemu_sequence(profile, [args.button])
-    except (KeyError, ValueError, SSHError) as exc:
+    except (KeyError, ValueError, OSError, json.JSONDecodeError) as exc:
         return _fail(str(exc))
+    except SSHError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_FAILURE
     if result.ok:
         print(f"pressed {args.button.upper()} on {profile.name}")
         return EXIT_OK
@@ -201,8 +211,11 @@ def cmd_combo(args: argparse.Namespace) -> int:
         profile = _resolve_profile(args.profile)
         client = _client_from_args(args)
         result = client.send_evemu_sequence(profile, [args.buttons])
-    except (KeyError, ValueError, SSHError) as exc:
+    except (KeyError, ValueError, OSError, json.JSONDecodeError) as exc:
         return _fail(str(exc))
+    except SSHError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_FAILURE
     if result.ok:
         names = "+".join(button.upper() for button in args.buttons)
         print(f"combo {names} sent to {profile.name}")
@@ -216,8 +229,11 @@ def cmd_screenshot(args: argparse.Namespace) -> int:
         profile = _resolve_profile(args.profile)
         client = _client_from_args(args)
         path = client.capture_screenshot(profile, args.output)
-    except (KeyError, ValueError, SSHError) as exc:
+    except (KeyError, ValueError, OSError, json.JSONDecodeError) as exc:
         return _fail(str(exc))
+    except SSHError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_FAILURE
     print(f"screenshot saved: {path}")
     return EXIT_OK
 
@@ -232,7 +248,11 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     output_dir = Path(scenario["output_dir"]) if scenario.get("output_dir") else None
     runner = ScenarioRunner(client, profile, output_dir=output_dir)
-    report = runner.run_scenario(scenario)
+    try:
+        report = runner.run_scenario(scenario)
+    finally:
+        if output_dir is not None:
+            runner.cleanup()
 
     if args.as_json:
         print(json.dumps(report, indent=2, ensure_ascii=False))

@@ -230,3 +230,21 @@ def test_capture_screenshot_cleans_remote_tmp_on_scp_error(
     with pytest.raises(SSHError):
         client.capture_screenshot(get_profile("rg40xx-h"), tmp_path / "x.png")
     assert any("rm -f" in c[-1] for c in calls if c[0] == "ssh")
+
+
+def test_v011_regressions() -> None:
+    from muos_device_lab.cli import build_parser
+
+    # Root-level --host before subcommand must not be overwritten by subparser defaults.
+    args = build_parser().parse_args(["--host", "192.0.2.99", "press", "A"])
+    assert args.host == "192.0.2.99"
+
+    # 3-part EV_KEY spec must emit paired press + release.
+    specs = parse_button_spec("EV_KEY:BTN_EAST:1")
+    assert len(specs) == 2 and specs[0].value == 1 and specs[1].value == 0
+
+    # Reject non-numeric or out-of-range hold_delay.
+    client = SafeSSHClient(host="192.0.2.50")
+    with pytest.raises(ValueError):
+        client.send_evemu_sequence(get_profile("rg40xx-h"), ["A"], hold_delay="0; reboot")  # type: ignore[arg-type]
+

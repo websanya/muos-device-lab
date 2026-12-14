@@ -182,8 +182,8 @@ def _check_png_stdlib(path: Path) -> tuple[bool, str]:
         chunk = data[position + 8:position + 8 + length]
         position += 12 + length
         if chunk_type == b"IHDR":
-            if length < 13:
-                return False, "truncated IHDR"
+            if length != 13 or len(chunk) != 13:
+                return False, "invalid IHDR chunk"
             ihdr = struct.unpack(">IIBBBBB", chunk)
         elif chunk_type == b"IDAT":
             idat.extend(chunk)
@@ -312,7 +312,7 @@ class ScenarioRunner:
             base.update(extra)
             base["ok"] = bool(extra.get("ok", True))
             base["detail"] = extra.get("detail", "")
-        except (SSHError, KeyError, ValueError, OSError) as exc:
+        except (SSHError, KeyError, ValueError, TypeError, AttributeError, OSError, re.error, struct.error) as exc:
             base["ok"] = False
             base["detail"] = f"{type(exc).__name__}: {exc}"
         return base
@@ -384,6 +384,12 @@ class ScenarioRunner:
         if not cmd:
             return {"ok": False, "detail": "assert_cmd step requires 'cmd'"}
         result = self.client.run(cmd)
+        if result.exit_code in (124, 255):
+            return {
+                "ok": False,
+                "exit_code": result.exit_code,
+                "detail": f"ssh transport/timeout failure (exit {result.exit_code}): {result.tail()}",
+            }
 
         problems: list[str] = []
         expected_codes = step.get("exit_code", 0)
@@ -399,7 +405,7 @@ class ScenarioRunner:
                     f"exit_code {result.exit_code}, expected one of {allowed}"
                 )
 
-        text = result.stdout or result.stderr
+        text = result.stdout
         stdout_regex = step.get("stdout_regex")
         if stdout_regex and not re.search(stdout_regex, text):
             problems.append(f"stdout does not match /{stdout_regex}/")

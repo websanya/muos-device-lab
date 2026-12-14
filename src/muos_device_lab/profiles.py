@@ -92,7 +92,8 @@ def parse_button_spec(spec: str) -> list[EventSpec]:
     if len(parts) == 3:
         ev_type, code, value = parts
         if ev_type.upper() in ("KEY", "EV_KEY"):
-            return [EventSpec(EV_KEY, code, int(value))]
+            val = int(value)
+            return [EventSpec(EV_KEY, code, val), EventSpec(EV_KEY, code, 0)]
         if ev_type.upper() in ("ABS", "EV_ABS"):
             return hat_button(code, int(value))
         raise ValueError(f"unknown event type {ev_type!r} in spec {spec!r}")
