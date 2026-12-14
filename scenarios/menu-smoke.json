@@ -1,0 +1,38 @@
+{
+  "name": "menu-smoke",
+  "output_dir": "artifacts/menu-smoke",
+  "steps": [
+    {
+      "type": "screenshot",
+      "as": "01_main_menu"
+    },
+    {
+      "type": "assert_nonblank",
+      "screenshot": "01_main_menu"
+    },
+    {
+      "type": "press",
+      "button": "A"
+    },
+    {
+      "type": "sleep",
+      "seconds": 1.2
+    },
+    {
+      "type": "screenshot",
+      "as": "02_explore"
+    },
+    {
+      "type": "assert_nonblank",
+      "screenshot": "02_explore"
+    },
+    {
+      "type": "press",
+      "button": "B"
+    },
+    {
+      "type": "sleep",
+      "seconds": 0.8
+    }
+  ]
+}

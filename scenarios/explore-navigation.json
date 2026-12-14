@@ -1,0 +1,38 @@
+{
+  "name": "explore-navigation",
+  "output_dir": "artifacts/explore-navigation",
+  "steps": [
+    {
+      "type": "press",
+      "button": "A"
+    },
+    {
+      "type": "sleep",
+      "seconds": 1.2
+    },
+    {
+      "type": "screenshot",
+      "as": "01_system_first"
+    },
+    {
+      "type": "press",
+      "button": "RIGHT"
+    },
+    {
+      "type": "sleep",
+      "seconds": 0.6
+    },
+    {
+      "type": "screenshot",
+      "as": "02_system_next"
+    },
+    {
+      "type": "assert_nonblank",
+      "screenshot": "02_system_next"
+    },
+    {
+      "type": "press",
+      "button": "B"
+    }
+  ]
+}

@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "muos-device-lab"
+version = "0.1.0"
+description = "Remote E2E QA harness for muOS Linux handhelds over SSH, evemu-event, and screen.sh"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.12"
+authors = [{name = "Alexander (websanya)"}]
+keywords = ["muos", "handheld", "anbernic", "e2e", "testing", "evemu", "qa"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = []
+
+[project.optional-dependencies]
+images = ["Pillow>=11.0"]
+dev = ["pytest>=8.3", "ruff>=0.8", "mypy>=1.13", "bandit>=1.8"]
+
+[project.scripts]
+muos-device-lab = "muos_device_lab.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/websanya/muos-device-lab"
+Repository = "https://github.com/websanya/muos-device-lab"
+Issues = "https://github.com/websanya/muos-device-lab/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_ignores = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

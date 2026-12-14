@@ -1,0 +1,229 @@
+"""Safe SSH/SCP transport for muOS devices.
+
+Design rules (hard requirements):
+
+* ``subprocess.run`` with argv lists only - never ``shell=True``.
+* Remote arguments quoted with :func:`shlex.quote`.
+* ``BatchMode=yes`` everywhere so nothing ever prompts for a password.
+* No hardcoded IPs or credentials: host/user/port/key come from the caller.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import shlex
+import subprocess
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+DEFAULT_CONNECT_TIMEOUT = 10
+DEFAULT_COMMAND_TIMEOUT = 30
+REMOTE_TMP_PREFIX = "muos-device-lab"
+
+
+class SSHError(RuntimeError):
+    """Raised when the SSH/SCP transport itself fails."""
+
+
+@dataclass(frozen=True)
+class CompletedResult:
+    """Outcome of one remote command."""
+
+    exit_code: int
+    stdout: str
+    stderr: str
+
+    @property
+    def ok(self) -> bool:
+        return self.exit_code == 0
+
+    def tail(self, limit: int = 400) -> str:
+        text = (self.stderr or self.stdout).strip()
+        return text[-limit:] if len(text) > limit else text
+
+
+def quote_argv(argv: Sequence[str]) -> str:
+    """Join argv into a shell-safe remote command line."""
+    return " ".join(shlex.quote(str(part)) for part in argv)
+
+
+class SafeSSHClient:
+    """Thin, dependency-free SSH client built on the system ``ssh``/``scp``."""
+
+    def __init__(
+        self,
+        host: str,
+        user: str = "root",
+        port: int = 22,
+        identity: str | None = None,
+        connect_timeout: int = DEFAULT_CONNECT_TIMEOUT,
+        command_timeout: int = DEFAULT_COMMAND_TIMEOUT,
+        strict_host_key: str = "accept-new",
+    ) -> None:
+        host_clean = host.strip()
+        user_clean = user.strip()
+        if not host_clean or host_clean.startswith("-") or any(c.isspace() for c in host_clean):
+            raise ValueError(f"invalid host: {host!r}")
+        if not user_clean or user_clean.startswith("-") or any(c.isspace() for c in user_clean):
+            raise ValueError(f"invalid user: {user!r}")
+        self.host = host_clean
+        self.user = user_clean
+        self.port = int(port)
+        self.identity = identity
+        self.connect_timeout = int(connect_timeout)
+        self.command_timeout = int(command_timeout)
+        self.strict_host_key = strict_host_key
+
+    # -- argv builders ----------------------------------------------------
+
+    def _ssh_base(self) -> list[str]:
+        base = [
+            "ssh",
+            "-o", "BatchMode=yes",
+            "-o", f"ConnectTimeout={self.connect_timeout}",
+            "-o", f"StrictHostKeyChecking={self.strict_host_key}",
+            "-p", str(self.port),
+        ]
+        if self.identity:
+            base += ["-i", self.identity]
+        return base
+
+    def _scp_base(self) -> list[str]:
+        base = [
+            "scp",
+            "-o", "BatchMode=yes",
+            "-o", f"ConnectTimeout={self.connect_timeout}",
+            "-o", f"StrictHostKeyChecking={self.strict_host_key}",
+            "-P", str(self.port),
+        ]
+        if self.identity:
+            base += ["-i", self.identity]
+        return base
+
+    @property
+    def target(self) -> str:
+        return f"{self.user}@{self.host}"
+
+    @staticmethod
+    def _remote_line(cmd: str | Sequence[str]) -> str:
+        if isinstance(cmd, str):
+            return cmd
+        return quote_argv(cmd)
+
+    # -- commands -----------------------------------------------------------
+
+    def run(self, cmd: str | Sequence[str], timeout: int | None = None) -> CompletedResult:
+        """Run one remote command.
+
+        ``cmd`` may be an argv list (each element is quoted) or an already
+        shell-quoted string. Never uses ``shell=True`` locally.
+        """
+        argv = self._ssh_base() + ["--", self.target, self._remote_line(cmd)]
+        effective = timeout or self.command_timeout
+        try:
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=effective,
+            )
+        except subprocess.TimeoutExpired:
+            return CompletedResult(124, "", f"ssh command timed out after {effective}s")
+        except OSError as exc:
+            raise SSHError(f"failed to spawn ssh: {exc}") from exc
+        return CompletedResult(proc.returncode, proc.stdout, proc.stderr)
+
+    # -- evemu input ---------------------------------------------------------
+
+    @staticmethod
+    def _spec_argv_str(profile, spec) -> str:
+        return quote_argv(spec.to_argv(profile.input_device))
+
+    def send_evemu_sequence(
+        self,
+        profile,
+        events: Sequence[str | Sequence[str]],
+        hold_delay: float = 0.05,
+        inter_delay: float = 0.05,
+        timeout: int | None = None,
+    ) -> CompletedResult:
+        """Send one or more button events to the device.
+
+        Each entry of ``events`` is either a logical button name (pressed and
+        released) or a list of names pressed *simultaneously* (all pressed,
+        held for ``hold_delay``, all released). Groups run in order with
+        ``inter_delay`` seconds between them.
+
+        Returns the CompletedResult of the remote command chain.
+        """
+        groups: list[list[str]] = []
+        for entry in events:
+            if isinstance(entry, str):
+                groups.append([entry])
+            elif isinstance(entry, (list, tuple)) and entry:
+                groups.append([str(name) for name in entry])
+            else:
+                raise ValueError(f"invalid event entry: {entry!r}")
+        if not groups:
+            raise ValueError("events must not be empty")
+
+        segments: list[str] = []
+        for group_index, group in enumerate(groups):
+            if group_index:
+                segments.append(f"sleep {inter_delay}")
+            down_parts: list[str] = []
+            up_parts: list[str] = []
+            for name in group:
+                specs = profile.resolve_button(name)
+                down_parts.append(self._spec_argv_str(profile, specs[0]))
+                up_parts.append(self._spec_argv_str(profile, specs[-1]))
+            down_chain = " && ".join(down_parts + [f"sleep {hold_delay}"])
+            up_chain = "; ".join(up_parts)
+            # Always emit release events even if a press or sleep fails.
+            segments.append(f"{{ {down_chain}; _rc=$?; {up_chain}; (exit $_rc); }}")
+
+        return self.run(" && ".join(segments), timeout=timeout)
+
+    # -- screenshots ------------------------------------------------------------
+
+    def capture_screenshot(self, profile, local_path: str | Path, timeout: int | None = None) -> Path:
+        """Capture the device screen into ``local_path``.
+
+        Runs ``profile.screen_cmd <remote-tmp>`` (unique ``/tmp`` path),
+        pulls the file via ``scp`` and always removes the remote temp file.
+        """
+        local_path = Path(local_path)
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        # Remote handheld tmpfs path with unique uuid4 filename; always removed in finally.
+        remote_tmp = f"/tmp/{REMOTE_TMP_PREFIX}-{uuid.uuid4().hex}.png"  # nosec B108
+        remote_cmd = quote_argv([profile.screen_cmd, remote_tmp])
+        effective = timeout or self.command_timeout
+        try:
+            result = self.run(remote_cmd, timeout=effective)
+            if not result.ok:
+                raise SSHError(
+                    f"{profile.screen_cmd} exited {result.exit_code}: {result.tail()}"
+                )
+            scp_argv = self._scp_base() + [
+                "--",
+                f"{self.target}:{remote_tmp}",
+                str(local_path.resolve()),
+            ]
+            try:
+                proc = subprocess.run(
+                    scp_argv, capture_output=True, text=True, timeout=effective
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise SSHError(f"scp timed out after {effective}s") from exc
+            except OSError as exc:
+                raise SSHError(f"failed to spawn scp: {exc}") from exc
+            if proc.returncode != 0:
+                raise SSHError(
+                    f"scp exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()}"
+                )
+        finally:
+            with contextlib.suppress(SSHError, OSError):
+                self.run(["rm", "-f", remote_tmp], timeout=10)
+        return local_path

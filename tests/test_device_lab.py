@@ -1,0 +1,232 @@
+from __future__ import annotations
+
+import json
+import struct
+import zlib
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from muos_device_lab import (
+    CompletedResult,
+    SafeSSHClient,
+    ScenarioRunner,
+    SSHError,
+    check_png_nonblank,
+    get_profile,
+    list_profiles,
+    parse_button_spec,
+)
+from muos_device_lab.cli import main
+
+
+def _make_png(width: int, height: int, rows: list[bytes]) -> bytes:
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    raw = b"".join(b"\x00" + row for row in rows)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _solid_png() -> bytes:
+    row = bytes([12, 34, 56] * 4)
+    return _make_png(4, 4, [row] * 4)
+
+
+def _varied_png() -> bytes:
+    row_a = bytes([12, 34, 56, 200, 10, 20, 12, 34, 56, 200, 10, 20])
+    row_b = bytes([99, 88, 77, 10, 200, 30, 99, 88, 77, 10, 200, 30])
+    return _make_png(4, 4, [row_a, row_b, row_a, row_b])
+
+
+class FakeSSHClient(SafeSSHClient):
+    def __init__(
+        self,
+        png_bytes: bytes | None = None,
+        cmd_exit: int = 0,
+        cmd_stdout: str = "123\n",
+    ) -> None:
+        super().__init__(host="192.0.2.10", user="root")
+        self.calls: list[list[str]] = []
+        self.png_bytes = png_bytes if png_bytes is not None else _varied_png()
+        self.cmd_exit = cmd_exit
+        self.cmd_stdout = cmd_stdout
+
+    def run(self, cmd: Any, timeout: int | None = None) -> CompletedResult:
+        self.calls.append([str(cmd)])
+        return CompletedResult(exit_code=self.cmd_exit, stdout=self.cmd_stdout, stderr="")
+
+    def send_evemu_sequence(
+        self,
+        profile: Any,
+        events: Any,
+        hold_delay: float = 0.05,
+        inter_delay: float = 0.05,
+        timeout: int | None = None,
+    ) -> CompletedResult:
+        self.calls.append(["evemu", profile.name, str(list(events))])
+        return CompletedResult(exit_code=0, stdout="", stderr="")
+
+    def capture_screenshot(
+        self, profile: Any, local_path: str | Path, timeout: int | None = None
+    ) -> Path:
+        out = Path(local_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(self.png_bytes)
+        self.calls.append(["screenshot", str(out)])
+        return out
+
+
+def test_builtin_profiles_and_button_specs() -> None:
+    names = list_profiles()
+    assert "rg40xx-h" in names
+    assert "rg35xx-plus" in names
+
+    prof = get_profile("rg40xx-h")
+    assert prof.input_device == "/dev/muinput/h700-source"
+    assert prof.resolution == (640, 480)
+    assert prof.resolve_button("A")[0].code == "BTN_EAST"
+    assert prof.resolve_button("RIGHT")[0].ev_type == "EV_ABS"
+
+    parsed3 = parse_button_spec("EV_ABS:ABS_HAT0X:-1")
+    assert len(parsed3) == 2
+    assert parsed3[0].value == -1 and parsed3[1].value == 0
+
+    parsed2 = parse_button_spec("ABS_HAT0Y:-1")
+    assert len(parsed2) == 2
+    assert parsed2[0].code == "ABS_HAT0Y" and parsed2[0].value == -1
+
+
+def test_png_nonblank_checker(tmp_path: Path) -> None:
+    solid = tmp_path / "solid.png"
+    varied = tmp_path / "varied.png"
+    bad = tmp_path / "bad.png"
+    solid.write_bytes(_solid_png())
+    varied.write_bytes(_varied_png())
+    bad.write_bytes(b"not a png")
+
+    assert check_png_nonblank(varied)[0] is True
+    assert check_png_nonblank(solid)[0] is False
+    assert check_png_nonblank(bad)[0] is False
+
+
+def test_scenario_runner_end_to_end(tmp_path: Path) -> None:
+    client = FakeSSHClient()
+    profile = get_profile("rg40xx-h")
+    runner = ScenarioRunner(client, profile, output_dir=tmp_path)
+    scenario = {
+        "name": "smoke",
+        "steps": [
+            {"type": "press", "button": "A"},
+            {"type": "combo", "buttons": ["MENU", "START"]},
+            {"type": "sleep", "seconds": 0.0},
+            {"type": "screenshot", "as": "shot"},
+            {"type": "assert_nonblank", "screenshot": "shot"},
+            {"type": "assert_cmd", "cmd": ["pgrep", "-x", "retroarch"]},
+        ],
+    }
+    report = runner.run_scenario(scenario)
+    assert report["passed"] is True
+    assert len(report["steps"]) == 6
+    assert (tmp_path / "shot.png").is_file()
+
+
+def test_scenario_runner_blocks_traversal_and_blank_png(tmp_path: Path) -> None:
+    client = FakeSSHClient(png_bytes=_solid_png())
+    profile = get_profile("rg40xx-h")
+    runner = ScenarioRunner(client, profile, output_dir=tmp_path)
+
+    bad_name = runner.run_scenario(
+        {"name": "traversal", "steps": [{"type": "screenshot", "as": "../../escape"}]}
+    )
+    assert bad_name["passed"] is False
+
+    blank_report = runner.run_scenario(
+        {
+            "name": "blank-fail",
+            "steps": [
+                {"type": "screenshot"},
+                {"type": "assert_nonblank", "screenshot": "shot-000"},
+            ],
+        }
+    )
+    assert blank_report["passed"] is False
+    assert blank_report["steps"][1]["ok"] is False
+
+
+def test_assert_cmd_defaults_to_exit_code_zero(tmp_path: Path) -> None:
+    client = FakeSSHClient(cmd_exit=255)
+    runner = ScenarioRunner(client, get_profile("rg40xx-h"), output_dir=tmp_path)
+    report = runner.run_scenario(
+        {"name": "ssh-fail", "steps": [{"type": "assert_cmd", "cmd": ["true"]}]}
+    )
+    assert report["passed"] is False
+
+
+def test_ssh_rejects_bad_host_user_and_quotes_remote_args(monkeypatch: pytest.MonkeyPatch) -> None:
+    for bad_host in ("   ", "-oProxyCommand=id", "192.0.2.1 foo"):
+        with pytest.raises(ValueError):
+            SafeSSHClient(host=bad_host)
+    for bad_user in ("", "-oFoo=bar", "root user"):
+        with pytest.raises(ValueError):
+            SafeSSHClient(host="192.0.2.50", user=bad_user)
+
+    captured: list[list[str]] = []
+
+    class _CP:
+        returncode = 0
+        stdout = "ok"
+        stderr = ""
+
+    def fake_run(argv: list[str], **kwargs: Any) -> _CP:
+        assert kwargs.get("shell") is not True
+        captured.append(argv)
+        return _CP()
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    client = SafeSSHClient(host="192.0.2.50")
+    res = client.run(["echo", "hello; rm -rf /"])
+    assert res.ok
+    assert "BatchMode=yes" in captured[0]
+    assert "--" in captured[0]
+    assert "'hello; rm -rf /'" in captured[0][-1]
+
+
+def test_cli_profiles_json(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = main(["profiles", "--json"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert isinstance(data, list)
+    assert any(item["name"] == "rg40xx-h" for item in data)
+
+
+def test_capture_screenshot_cleans_remote_tmp_on_scp_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[list[str]] = []
+
+    class _CP:
+        def __init__(self, rc: int) -> None:
+            self.returncode = rc
+            self.stdout = ""
+            self.stderr = "scp boom" if rc else ""
+
+    def fake_run(argv: list[str], **kwargs: Any) -> _CP:
+        calls.append(argv)
+        if argv[0] == "scp":
+            return _CP(1)
+        return _CP(0)
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    client = SafeSSHClient(host="192.0.2.50")
+    with pytest.raises(SSHError):
+        client.capture_screenshot(get_profile("rg40xx-h"), tmp_path / "x.png")
+    assert any("rm -f" in c[-1] for c in calls if c[0] == "ssh")

@@ -1,0 +1,51 @@
+{
+  "name": "retroarch-launch-exit",
+  "output_dir": "artifacts/retroarch-launch-exit",
+  "steps": [
+    {
+      "type": "press",
+      "button": "A"
+    },
+    {
+      "type": "sleep",
+      "seconds": 4.0
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": ["pgrep", "-x", "retroarch"],
+      "exit_code": 0
+    },
+    {
+      "type": "screenshot",
+      "as": "01_in_game"
+    },
+    {
+      "type": "assert_nonblank",
+      "screenshot": "01_in_game"
+    },
+    {
+      "type": "combo",
+      "buttons": ["MENU", "START"]
+    },
+    {
+      "type": "sleep",
+      "seconds": 0.4
+    },
+    {
+      "type": "combo",
+      "buttons": ["MENU", "START"]
+    },
+    {
+      "type": "sleep",
+      "seconds": 2.0
+    },
+    {
+      "type": "screenshot",
+      "as": "02_after_exit"
+    },
+    {
+      "type": "assert_nonblank",
+      "screenshot": "02_after_exit"
+    }
+  ]
+}
