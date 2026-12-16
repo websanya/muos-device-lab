@@ -1,0 +1,13 @@
+# Engineering & QA Rules (`muos-device-lab`)
+
+## Core Testing Rule (No Test, No Merge)
+
+1. **Bug fixes:** Every bug fix must ship with a regression test in `tests/` that fails before the fix and passes after.
+2. **New features:** Every feature must ship with deterministic stub-SSH unit tests (`pytest`), `ruff check`, and `bandit -q -ll`.
+3. **Scenario schema stability:** Treat the JSON scenario format as a versioned contract (`muos-neoretro` depends on it). Do not make breaking schema changes in patch releases.
+4. **Pre-release hardware smoke:** Run at least one live scenario (`doctor` + `scenarios/menu-smoke.json`) on a real muOS handheld before tagging a release.
+
+## Security Invariants
+
+- Never use `shell=True`; always pass argv lists with `--` before SSH/SCP operands and `shlex.quote` for remote commands.
+- Always validate host/user/button/screenshot inputs strictly and clean up remote `/tmp` files in `finally`.
