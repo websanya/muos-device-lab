@@ -242,5 +242,5 @@ class SafeSSHClient:
                 )
         finally:
             with contextlib.suppress(SSHError, OSError):
-                self.run(["rm", "-f", remote_tmp], timeout=10)
+                self.run(["rm", "-f", remote_tmp, remote_tmp + ".state"], timeout=10)
         return local_path

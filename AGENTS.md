@@ -7,6 +7,10 @@
 3. **Scenario schema stability:** Treat the JSON scenario format as a versioned contract (`muos-neoretro` depends on it). Do not make breaking schema changes in patch releases.
 4. **Pre-release hardware smoke:** Run at least one live scenario (`doctor` + `scenarios/menu-smoke.json`) on a real muOS handheld before tagging a release.
 
+## RG40XX H on Supernova
+
+Use `rg40xx-h-supernova-2612` on 2612. Keep the older A and B mapping in `rg40xx-h`. Start `menu-smoke.json` awake with Content selected. Check both foreground modules across the transition. The volume scenario observes the built-in `audiocodec` mixer. USB snapshots describe the controller at capture time and cannot prove that a peripheral works.
+
 ## Security Invariants
 
 - Never use `shell=True`; always pass argv lists with `--` before SSH/SCP operands and `shlex.quote` for remote commands.

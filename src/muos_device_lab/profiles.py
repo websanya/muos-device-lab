@@ -17,7 +17,7 @@ Custom profiles can also describe buttons as strings (see
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 EV_KEY = "EV_KEY"
 EV_ABS = "EV_ABS"
@@ -199,6 +199,12 @@ def _register(profile: DeviceProfile) -> None:
 
 
 _register(_rg40xx_h())
+_legacy = _rg40xx_h()
+_register(replace(
+    _legacy,
+    name="rg40xx-h-supernova-2612",
+    buttons={**_legacy.buttons, "A": key_button("BTN_SOUTH"), "B": key_button("BTN_EAST")},
+))
 _register(_rg35xx_plus())
 
 

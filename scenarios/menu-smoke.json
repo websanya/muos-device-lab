@@ -3,6 +3,23 @@
   "output_dir": "artifacts/menu-smoke",
   "steps": [
     {
+      "type": "assert_cmd",
+      "cmd": [
+        "pgrep",
+        "-x",
+        "muxlaunch"
+      ]
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "pgrep",
+        "-x",
+        "muxplore"
+      ],
+      "exit_code": 1
+    },
+    {
       "type": "screenshot",
       "as": "01_main_menu"
     },
@@ -19,6 +36,23 @@
       "seconds": 1.2
     },
     {
+      "type": "assert_cmd",
+      "cmd": [
+        "pgrep",
+        "-x",
+        "muxplore"
+      ]
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "pgrep",
+        "-x",
+        "muxlaunch"
+      ],
+      "exit_code": 1
+    },
+    {
       "type": "screenshot",
       "as": "02_explore"
     },
@@ -33,6 +67,23 @@
     {
       "type": "sleep",
       "seconds": 0.8
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "pgrep",
+        "-x",
+        "muxlaunch"
+      ]
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "pgrep",
+        "-x",
+        "muxplore"
+      ],
+      "exit_code": 1
     }
   ]
 }

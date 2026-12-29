@@ -383,6 +383,9 @@ class ScenarioRunner:
         cmd = step.get("cmd")
         if not cmd:
             return {"ok": False, "detail": "assert_cmd step requires 'cmd'"}
+        limit = step.get("stdout_limit", 200)
+        if type(limit) is not int or not 1 <= limit <= 16384:
+            return {"ok": False, "detail": "stdout_limit must be an integer from 1 to 16384"}
         result = self.client.run(cmd)
         if result.exit_code in (124, 255):
             return {
@@ -419,7 +422,8 @@ class ScenarioRunner:
             "cmd": cmd if isinstance(cmd, str) else list(cmd),
             "exit_code": result.exit_code,
             "detail": "; ".join(problems) if problems else "assert_cmd passed",
-            "stdout_tail": (result.stdout or "")[-200:],
+            "stdout_tail": (result.stdout or "")[-limit:],
+            "stdout_truncated": len(result.stdout or "") > limit,
         }
 
     def _step_assert_nonblank(self, step: dict[str, Any]) -> dict[str, Any]:

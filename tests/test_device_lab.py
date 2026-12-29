@@ -248,3 +248,201 @@ def test_v011_regressions() -> None:
     with pytest.raises(ValueError):
         client.send_evemu_sequence(get_profile("rg40xx-h"), ["A"], hold_delay="0; reboot")  # type: ignore[arg-type]
 
+
+
+def test_supernova_profile_preserves_legacy_mapping() -> None:
+    old = get_profile("rg40xx-h")
+    new = get_profile("rg40xx-h-supernova-2612")
+    assert (old.resolve_button("A")[0].code, old.resolve_button("B")[0].code) == (
+        "BTN_EAST", "BTN_SOUTH"
+    )
+    assert (new.resolve_button("A")[0].code, new.resolve_button("B")[0].code) == (
+        "BTN_SOUTH", "BTN_EAST"
+    )
+    assert new.resolve_button("UP") == old.resolve_button("UP")
+
+
+def test_menu_smoke_requires_process_transitions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from muos_device_lab.runner import load_scenario
+
+    monkeypatch.setattr("muos_device_lab.runner.time.sleep", lambda _: None)
+    scenario = load_scenario(Path(__file__).parents[1] / "scenarios/menu-smoke.json")
+
+    class MenuClient(FakeSSHClient):
+        def __init__(self, transitions: bool) -> None:
+            super().__init__()
+            self.process = "muxlaunch"
+            self.transitions = transitions
+
+        def run(self, cmd: Any, timeout: int | None = None) -> CompletedResult:
+            if isinstance(cmd, list) and cmd[:2] == ["pgrep", "-x"]:
+                return CompletedResult(int(cmd[2] != self.process), "", "")
+            return super().run(cmd, timeout)
+
+        def send_evemu_sequence(self, profile: Any, events: Any, **kwargs: Any) -> CompletedResult:
+            if self.transitions:
+                self.process = {"A": "muxplore", "B": "muxlaunch"}.get(events[0], self.process)
+            return CompletedResult(0, "", "")
+
+    for transitions in (False, True):
+        runner = ScenarioRunner(MenuClient(transitions), get_profile("rg40xx-h-supernova-2612"),
+                                output_dir=tmp_path)
+        assert runner.run_scenario(scenario)["passed"] is transitions
+        runner.cleanup()
+
+
+@pytest.mark.parametrize("scp_exit", [0, 1])
+def test_capture_removes_png_and_state_on_success_and_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scp_exit: int
+) -> None:
+    import shlex
+
+    calls: list[list[str]] = []
+
+    class CP:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(argv: list[str], **kwargs: Any) -> CP:
+        calls.append(argv)
+        result = CP()
+        result.returncode = scp_exit if argv[0] == "scp" else 0
+        return result
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    client = SafeSSHClient(host="192.0.2.50")
+    if scp_exit:
+        with pytest.raises(SSHError):
+            client.capture_screenshot(get_profile("rg40xx-h"), tmp_path / "x.png")
+    else:
+        client.capture_screenshot(get_profile("rg40xx-h"), tmp_path / "x.png")
+    cleanup = shlex.split(calls[-1][-1])
+    assert cleanup[:2] == ["rm", "-f"]
+    assert cleanup[2].startswith("/tmp/muos-device-lab-") and cleanup[2].endswith(".png")
+    assert cleanup[3] == cleanup[2] + ".state"
+
+
+def test_assert_cmd_stdout_limit_is_bounded_and_reports_truncation(tmp_path: Path) -> None:
+    client = FakeSSHClient(cmd_stdout="0123456789")
+    runner = ScenarioRunner(client, get_profile("rg40xx-h"), output_dir=tmp_path)
+    for value in (True, "4", 0, 16385):
+        report = runner.run_scenario({"steps": [{"type": "assert_cmd", "cmd": ["true"],
+                                                 "stdout_limit": value}]})
+        assert not report["passed"]
+    assert client.calls == []
+    report = runner.run_scenario({"steps": [{"type": "assert_cmd", "cmd": ["true"],
+                                             "stdout_limit": 4}]})
+    assert report["steps"][0]["stdout_tail"] == "6789"
+    assert report["steps"][0]["stdout_truncated"] is True
+    runner.cleanup()
+
+
+def test_volume_observation_continues_after_missing_mixer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muos_device_lab.runner import load_scenario
+
+    monkeypatch.setattr("muos_device_lab.runner.time.sleep", lambda _: None)
+    scenario = load_scenario(Path(__file__).parents[1] / "scenarios/volume-observe.json")
+
+    class MissingMixer(FakeSSHClient):
+        def run(self, cmd: Any, timeout: int | None = None) -> CompletedResult:
+            self.calls.append(cmd)
+            if cmd[0] == "amixer":
+                return CompletedResult(127, "", "amixer unavailable")
+            return CompletedResult(0, "card data", "")
+
+    client = MissingMixer()
+    runner = ScenarioRunner(client, get_profile("rg40xx-h"), output_dir=tmp_path)
+    report = runner.run_scenario(scenario)
+    assert report["passed"] is False
+    assert report["steps"][0]["stdout_tail"] == "card data"
+    assert report["steps"][-1]["exit_code"] == 127
+    assert client.calls.count(["amixer", "-c", "audiocodec", "scontents"]) == 3
+    runner.cleanup()
+
+
+def test_usb_snapshot_distinguishes_target_and_unavailable_source() -> None:
+    from muos_device_lab.usb import usb_snapshot
+
+    class USBClient(FakeSSHClient):
+        def __init__(self, output: str, code: int = 0) -> None:
+            super().__init__()
+            self.output = output
+            self.code = code
+
+        def run(self, cmd: Any, timeout: int | None = None) -> CompletedResult:
+            assert "serial" not in cmd
+            return CompletedResult(self.code, self.output, "")
+
+    hub = "SOURCE\tavailable\nDEVICE\tusb1\t1d6b\t0002\t09\t480\nROLE\tcontroller\thost\n"
+    target = "DEVICE\t1-1\t1234\tabcd\t00\t12\n"
+    assert usb_snapshot(USBClient(hub), "1234:abcd", "before")["status"] == "not_enumerated"
+    connected = usb_snapshot(USBClient(hub + target), "1234:abcd", "connected")
+    assert connected["status"] == "present"
+    assert connected["roles"][0]["state"] == "host"
+    partial = usb_snapshot(USBClient(hub + target + "ERROR\tudc-unreadable\n"),
+                           "1234:abcd", "connected")
+    assert partial["status"] == "present" and partial["udc_status"] == "read_error"
+    assert usb_snapshot(USBClient(hub + "ERROR\tdevice-unreadable\n"),
+                        "1234:abcd", "connected")["status"] == "source_unavailable"
+    assert usb_snapshot(USBClient("SOURCE\tavailable\n"), "1234:abcd", "before")["status"] == "no_active_host_bus"
+    assert usb_snapshot(USBClient("SOURCE\tunavailable\n"), "1234:abcd", "before")["status"] == "source_unavailable"
+    assert usb_snapshot(USBClient(hub, 255), "1234:abcd", "after")["status"] == "transport_error"
+    assert usb_snapshot(USBClient(hub + "DEVICE\tserial-secret\t1234\tabcd\t00\t12\n"),
+                        "1234:abcd", "connected")["status"] == "source_unavailable"
+    with pytest.raises(ValueError):
+        usb_snapshot(USBClient(hub), "1234:abcd;id", "before")
+
+
+def test_volume_observation_reads_muos_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from muos_device_lab.runner import load_scenario
+
+    monkeypatch.setattr("muos_device_lab.runner.time.sleep", lambda _: None)
+    client = FakeSSHClient(cmd_stdout="40%\n")
+    runner = ScenarioRunner(client, get_profile("rg40xx-h"), output_dir=tmp_path)
+    scenario = load_scenario(Path(__file__).parents[1] / "scenarios/volume-observe.json")
+    assert runner.run_scenario(scenario)["passed"]
+    assert sum("audio.sh" in call[0] for call in client.calls) == 3
+    assert sum("/general/volume" in call[0] for call in client.calls) == 3
+    commands = [step.get("cmd") for step in scenario["steps"]]
+    assert commands.count(["amixer", "-c", "audiocodec", "scontrols"]) == 1
+    assert commands.count(["amixer", "-c", "audiocodec", "scontents"]) == 3
+    runner.cleanup()
+
+
+def test_usb_collector_reads_only_allowlisted_attributes(tmp_path: Path) -> None:
+    import subprocess
+
+    from muos_device_lab.usb import _SNAPSHOT, usb_snapshot
+
+    usb = tmp_path / "devices"
+    roles = tmp_path / "roles"
+    udc = tmp_path / "udc"
+    for path in (usb / "usb1", usb / "1-1", roles / "controller", udc / "controller"):
+        path.mkdir(parents=True)
+    for path, vid, pid, klass, speed in (
+        (usb / "usb1", "1d6b", "0002", "09", "480"),
+        (usb / "1-1", "1234", "abcd", "00", "12"),
+    ):
+        for name, value in (("idVendor", vid), ("idProduct", pid),
+                            ("bDeviceClass", klass), ("speed", speed),
+                            ("serial", "PRIVATE-SERIAL")):
+            (path / name).write_text(value + "\n")
+    (roles / "controller" / "role").write_text("host\n")
+    (udc / "controller" / "state").write_text("not attached\n")
+    script = (_SNAPSHOT.replace("/sys/bus/usb/devices", str(usb))
+              .replace("/sys/class/usb_role", str(roles))
+              .replace("/sys/class/udc", str(udc)))
+    result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True)  # noqa: S603
+    assert "PRIVATE-SERIAL" not in result.stdout
+    report = usb_snapshot(FakeSSHClient(cmd_stdout=result.stdout), "1234:abcd", "connected")
+    assert report["status"] == "present"
+    assert report["udc"][0]["state"] == "not attached"
+    import shutil
+
+    shutil.rmtree(usb / "1-1")
+    result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True)  # noqa: S603
+    report = usb_snapshot(FakeSSHClient(cmd_stdout=result.stdout), "1234:abcd", "after")
+    assert report["status"] == "not_enumerated"

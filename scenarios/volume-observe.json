@@ -1,0 +1,149 @@
+{
+  "name": "volume-observe",
+  "continue_on_failure": true,
+  "steps": [
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "cat",
+        "/etc/os-release"
+      ],
+      "stdout_limit": 4096
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "cat",
+        "/proc/uptime"
+      ]
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "cat",
+        "/proc/asound/cards"
+      ],
+      "stdout_limit": 4096
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "amixer",
+        "-c",
+        "audiocodec",
+        "scontrols"
+      ],
+      "stdout_limit": 8192
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "date",
+        "-u",
+        "+%Y-%m-%dT%H:%M:%SZ"
+      ]
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "/opt/muos/script/device/audio.sh",
+        "I"
+      ],
+      "stdout_regex": "^[0-9]{1,3}%\\s*$"
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "cat",
+        "/opt/muos/config/settings/general/volume"
+      ],
+      "stdout_limit": 256
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "amixer",
+        "-c",
+        "audiocodec",
+        "scontents"
+      ],
+      "stdout_limit": 16384
+    },
+    {
+      "type": "sleep",
+      "seconds": 2
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "date",
+        "-u",
+        "+%Y-%m-%dT%H:%M:%SZ"
+      ]
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "/opt/muos/script/device/audio.sh",
+        "I"
+      ],
+      "stdout_regex": "^[0-9]{1,3}%\\s*$"
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "cat",
+        "/opt/muos/config/settings/general/volume"
+      ],
+      "stdout_limit": 256
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "amixer",
+        "-c",
+        "audiocodec",
+        "scontents"
+      ],
+      "stdout_limit": 16384
+    },
+    {
+      "type": "sleep",
+      "seconds": 2
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "date",
+        "-u",
+        "+%Y-%m-%dT%H:%M:%SZ"
+      ]
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "/opt/muos/script/device/audio.sh",
+        "I"
+      ],
+      "stdout_regex": "^[0-9]{1,3}%\\s*$"
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "cat",
+        "/opt/muos/config/settings/general/volume"
+      ],
+      "stdout_limit": 256
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "amixer",
+        "-c",
+        "audiocodec",
+        "scontents"
+      ],
+      "stdout_limit": 16384
+    }
+  ]
+}

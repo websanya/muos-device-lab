@@ -15,6 +15,7 @@ from pathlib import Path
 from .profiles import DeviceProfile, get_profile, list_profiles, load_profile_file
 from .runner import ScenarioRunner, load_scenario
 from .ssh import SafeSSHClient, SSHError
+from .usb import usb_snapshot
 
 EXIT_OK = 0
 EXIT_FAILURE = 1
@@ -98,6 +99,9 @@ def build_parser() -> argparse.ArgumentParser:
         dest="as_json",
         help="print the full report as JSON",
     )
+    usb = sub.add_parser("usb-snapshot", parents=[common_sub], help="read USB sysfs state")
+    usb.add_argument("--target", required=True, help="expected USB VID:PID, four hex digits each")
+    usb.add_argument("--phase", required=True, choices=("before", "connected", "after"))
     return parser
 
 
@@ -268,7 +272,17 @@ def cmd_run(args: argparse.Namespace) -> int:
     return EXIT_OK if report["passed"] else EXIT_FAILURE
 
 
+def cmd_usb_snapshot(args: argparse.Namespace) -> int:
+    try:
+        report = usb_snapshot(_client_from_args(args), args.target, args.phase)
+    except (ValueError, SSHError) as exc:
+        return _fail(str(exc))
+    print(json.dumps(report, indent=2))
+    return EXIT_OK if report["status"] in ("present", "not_enumerated") else EXIT_FAILURE
+
+
 _HANDLERS = {
+    "usb-snapshot": cmd_usb_snapshot,
     "profiles": cmd_profiles,
     "doctor": cmd_doctor,
     "press": cmd_press,
