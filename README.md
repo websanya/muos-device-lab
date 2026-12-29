@@ -1,5 +1,10 @@
 # muos-device-lab
 
+[![CI](https://github.com/websanya/muos-device-lab/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/websanya/muos-device-lab/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/websanya/muos-device-lab)](https://github.com/websanya/muos-device-lab/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
+[![Python: 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB)](pyproject.toml)
+
 CLI for remote E2E testing of muOS Linux handhelds over SSH, `evemu-event`, and `screen.sh`.
 
 Built for theme authors, port maintainers, and muOS developers who want repeatable UI navigation, real-hardware screenshot checks, and automated launch and exit checks without manually tapping through menus on every change.
@@ -65,6 +70,10 @@ mypy src
 ## Related projects
 
 Use [muos-theme-lint](https://github.com/websanya/muos-theme-lint) to catch theme and PlutoSVG errors before testing on hardware. For runtime telemetry and sleep battery tracking, see [muos-observer](https://websanya.github.io/muos-observer/). For a theme tested with this CLI, see [NeoRetro for muOS](https://websanya.github.io/muos-neoretro/). All active projects are indexed at [websanya.github.io](https://websanya.github.io/).
+
+---
+
+[Support muos-device-lab on Boosty](https://boosty.to/websanya)
 
 ## License
 
