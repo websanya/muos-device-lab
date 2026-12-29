@@ -48,7 +48,7 @@ muos-device-lab run scenarios/menu-smoke.json --profile rg40xx-h --json
 | Profile | Input node | Resolution | Status |
 |---|---|---|---|
 | `rg40xx-h` | `/dev/muinput/h700-source` | `640x480` | Verified on muOS 2606.0 |
-| `rg40xx-h-supernova-2612` | `/dev/muinput/h700-source` | `640x480` | A uses BTN_SOUTH, B uses BTN_EAST |
+| `rg40xx-h-supernova-2612` | `/dev/muinput/h700-source` | `640x480` | Target: muOS 2612 (A=BTN_SOUTH, B=BTN_EAST) |
 | `rg35xx-plus` | `/dev/input/event0` | `640x480` | Template |
 
 Pass `--profile /path/to/custom-profile.json` to define other handhelds or custom button maps.

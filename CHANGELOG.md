@@ -2,6 +2,21 @@
 
 All notable changes to `muos-device-lab` are documented in this file.
 
+## [0.2.0], 2026-12-30
+
+### Added
+- Built-in device profile `rg40xx-h-supernova-2612`. A maps to BTN_SOUTH and B maps to BTN_EAST. The legacy A/B mapping in `rg40xx-h` remains unchanged.
+- Built-in audiocodec mixer volume observation scenario in `scenarios/volume-observe.json`. It captures built-in output only and relies on manual comparison.
+- USB controller state snapshot command `usb-snapshot` in `usb.py`. Snapshots describe controller state at capture time and cannot prove peripheral operation.
+
+### Changed
+- `scenarios/menu-smoke.json` now asserts foreground module transitions for Home (`muxlaunch`) and Explore (`muxplore`).
+- `assert_cmd` now supports a configurable `stdout_limit` (1 to 16384 characters, default 200) and marks truncated output in reports.
+- Updated the `rg35xx-plus` template profile input node to `/dev/input/event0` in `README.md`.
+
+### Fixed
+- `SafeSSHClient.capture_screenshot()` now removes temporary remote `.png.state` files alongside screenshots on both success and failure.
+
 ## [0.1.1], 2026-12-14
 
 ### Fixed
