@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -20,6 +21,24 @@ from .usb import usb_snapshot
 EXIT_OK = 0
 EXIT_FAILURE = 1
 EXIT_USAGE = 2
+
+_VERSION_PREFIX_RE = re.compile(r"^([0-9]{4})")
+
+# Read-only /dev/fb0 holder probe: one "pid:comm" line per distinct holder.
+_FB0_HOLDERS_SH = r"""for fd in /proc/[0-9]*/fd/*; do
+  tgt=$(readlink "$fd" 2>/dev/null) || continue
+  [ "$tgt" = "/dev/fb0" ] || continue
+  pid=${fd#/proc/}
+  pid=${pid%%/*}
+  comm=$(cat "/proc/$pid/comm" 2>/dev/null) || comm='?'
+  printf '%s:%s\n' "$pid" "$comm"
+done"""
+
+# Read-only idle/blank probe: exit 0 when idle or blanked, exit 1 otherwise.
+_IDLE_BLANK_SH = r"""if [ -e /tmp/mux_blank ]; then exit 0; fi
+state=$(cat /run/muos/idle_state 2>/dev/null)
+if [ "$state" = "1" ]; then exit 0; fi
+exit 1"""
 
 
 def _common_parser(*, suppress_defaults: bool = False) -> argparse.ArgumentParser:
@@ -129,6 +148,26 @@ def _client_from_args(args: argparse.Namespace) -> SafeSSHClient:
     )
 
 
+def _read_remote_text(client: SafeSSHClient, path: str) -> str | None:
+    """Read one remote file; ``None`` when absent, SSHError on transport loss."""
+    result = client.run(["cat", path])
+    if result.exit_code in (124, 255):
+        raise SSHError(f"transport failure reading {path} (exit {result.exit_code})")
+    if result.ok:
+        return (result.stdout or "").strip()
+    return None
+
+
+def _parse_fb0_holders(stdout: str) -> dict[str, str]:
+    """Parse ``pid:comm`` lines into a pid -> comm mapping (pid-keyed)."""
+    holders: dict[str, str] = {}
+    for line in stdout.splitlines():
+        pid, sep, comm = line.partition(":")
+        if sep and pid.isdigit():
+            holders.setdefault(pid, comm or "?")
+    return holders
+
+
 # -- subcommand implementations -------------------------------------------------
 
 
@@ -160,7 +199,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     try:
         profile = _resolve_profile(args.profile)
         client = _client_from_args(args)
-    except (KeyError, ValueError) as exc:
+    except (KeyError, ValueError, OSError, json.JSONDecodeError) as exc:
         return _fail(str(exc))
 
     checks: list[tuple[str, str | list[str]]] = [
@@ -178,13 +217,70 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     ]
 
     failures = 0
-    for label, remote_cmd in checks:
-        result = client.run(remote_cmd)
-        if result.ok:
-            print(f"[ ok ] {label}")
+    try:
+        for position, (label, remote_cmd) in enumerate(checks):
+            result = client.run(remote_cmd)
+            if result.ok:
+                print(f"[ ok ] {label}")
+            else:
+                failures += 1
+                print(f"[FAIL] {label} (exit {result.exit_code}: {result.tail(200)})")
+                if position == 0:
+                    print("doctor: device unreachable; skipping remaining checks")
+                    print(f"doctor: {failures} check(s) failed")
+                    return EXIT_FAILURE
+
+        version = _read_remote_text(client, "/opt/muos/config/system/version")
+        board = _read_remote_text(client, "/opt/muos/device/config/board/name")
+        if version:
+            print(f"[ ok ] muOS version: {version}")
+        if board:
+            print(f"[ ok ] board: {board}")
+        if version:
+            match = _VERSION_PREFIX_RE.match(version)
+            if match:
+                prefix = int(match.group(1))
+                if prefix >= 2612 and profile.name == "rg40xx-h":
+                    failures += 1
+                    print(
+                        f"[FAIL] device reports muOS {version} (prefix {prefix}); "
+                        "A/B mapping needs --profile rg40xx-h-supernova-2612"
+                    )
+                elif prefix in (2601, 2606) and profile.name == "rg40xx-h-supernova-2612":
+                    failures += 1
+                    print(
+                        f"[FAIL] device reports muOS {version} (prefix {prefix}); "
+                        "legacy A/B mapping needs --profile rg40xx-h"
+                    )
+
+        fb = client.run(_FB0_HOLDERS_SH)
+        if fb.exit_code in (124, 255):
+            print(f"[WARN] /dev/fb0 holder probe unavailable (exit {fb.exit_code})")
         else:
-            failures += 1
-            print(f"[FAIL] {label} (exit {result.exit_code}: {result.tail(200)})")
+            holders = _parse_fb0_holders(fb.stdout or "")
+            comms = {comm for comm in holders.values()}
+            pid_list = ", ".join(f"{pid} ({holders[pid]})" for pid in sorted(holders))
+            frontend = any(
+                comm.startswith("mux") and comm != "muxmessage" for comm in comms
+            )
+            if "muxmessage" in comms and frontend:
+                failures += 1
+                print(f"[FAIL] muxmessage holds /dev/fb0 alongside mux frontend: {pid_list}")
+            elif len(holders) > 1:
+                print(f"[WARN] /dev/fb0 held by multiple processes: {pid_list}")
+            else:
+                print(f"[ ok ] /dev/fb0 holders: {pid_list or 'none'}")
+
+        idle = client.run(_IDLE_BLANK_SH)
+        if idle.exit_code in (124, 255):
+            print(f"[WARN] idle/blank probe unavailable (exit {idle.exit_code})")
+        elif idle.ok:
+            print("[WARN] device idle or screen blank (/run/muos/idle_state=1 or /tmp/mux_blank)")
+        else:
+            print("[ ok ] device not idle/blank")
+    except SSHError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_FAILURE
 
     if failures:
         print(f"doctor: {failures} check(s) failed")

@@ -13,14 +13,19 @@ Scenario file schema::
         {"type": "screenshot", "as": "home"},
         {"type": "assert_cmd", "cmd": ["pgrep", "-f", "emu"], "stdout_regex": "emu", "exit_code": 0},
         {"type": "assert_cmd", "cmd": "cat /proc/mounts | grep -c sdcard", "exit_code": 0, "stdout_regex": "^[1-9]"},
-        {"type": "assert_nonblank", "screenshot": "home"}
+        {"type": "assert_nonblank", "screenshot": "home"},
+        {"type": "wait_for", "cmd": ["pgrep", "-x", "muxplore"], "timeout": 15.0},
+        {"type": "ensure_awake", "button": "B"}
       ]
     }
 
 ``assert_cmd`` checks: ``exit_code`` (int or list of ints), ``stdout_regex``
-and/or ``stdout_not_regex`` (applied to stdout, falling back to stderr when
-stdout is empty). ``assert_nonblank`` validates the PNG structure and that
-the image is not a single-colour solid; Pillow is used when available,
+and/or ``stdout_not_regex``. Both are matched against stdout only (stderr is
+never used as a fallback). ``stdout_limit`` bounds the reported tail.
+``wait_for`` polls the same expectations until a deadline. ``ensure_awake``
+probes muOS idle/blank state read-only and wakes the device with a single
+button press when needed. ``assert_nonblank`` validates the PNG structure and
+that the image is not a single-colour solid; Pillow is used when available,
 otherwise a pure-stdlib chunk/zlib parser does the job.
 """
 
@@ -43,9 +48,45 @@ except ImportError:  # pragma: no cover
     Image = None  # type: ignore[assignment]
 
 from .profiles import DeviceProfile
-from .ssh import SafeSSHClient, SSHError
+from .ssh import CompletedResult, SafeSSHClient, SSHError
 
-STEP_TYPES = ("press", "combo", "sleep", "screenshot", "assert_cmd", "assert_nonblank")
+STEP_TYPES = (
+    "press",
+    "combo",
+    "sleep",
+    "screenshot",
+    "assert_cmd",
+    "assert_nonblank",
+    "wait_for",
+    "ensure_awake",
+)
+
+_SCENARIO_TOP_KEYS = frozenset(
+    {"name", "output_dir", "continue_on_failure", "steps", "description", "version"}
+)
+_COMMON_STEP_KEYS = frozenset({"type", "name", "comment"})
+_STEP_TYPE_KEYS: dict[str, frozenset[str]] = {
+    "press": frozenset({"button", "hold_delay"}),
+    "combo": frozenset({"buttons", "hold_delay"}),
+    "sleep": frozenset({"seconds"}),
+    "screenshot": frozenset({"as"}),
+    "assert_cmd": frozenset(
+        {"cmd", "exit_code", "stdout_regex", "stdout_not_regex", "stdout_limit"}
+    ),
+    "assert_nonblank": frozenset({"screenshot", "path"}),
+    "wait_for": frozenset(
+        {"cmd", "exit_code", "stdout_regex", "stdout_not_regex", "stdout_limit",
+         "timeout", "interval"}
+    ),
+    "ensure_awake": frozenset({"button", "timeout", "settle"}),
+}
+
+# Read-only muOS awake probe: prints AWAKE or BLANK, always exit 0.
+_MUOS_AWAKE_PROBE = (
+    r'''if [ -e /tmp/mux_blank ] || [ "$(cat /run/muos/idle_state 2>/dev/null)" = 1 ]; '''
+    r'''then printf 'BLANK\n'; else printf 'AWAKE\n'; fi'''
+)
+_AWAKE_POLL_INTERVAL = 0.25
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _MAX_PNG_RAW_BYTES = 32 * 1024 * 1024
@@ -60,16 +101,30 @@ def load_scenario(path: str | Path) -> dict[str, Any]:
     scenario = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(scenario, dict):
         raise ValueError("scenario must be a JSON object")
+    unknown_top = sorted(set(scenario) - _SCENARIO_TOP_KEYS)
+    if unknown_top:
+        raise ValueError(
+            f"scenario has unknown top-level key(s): {', '.join(unknown_top)} "
+            f"(allowed: {', '.join(sorted(_SCENARIO_TOP_KEYS))})"
+        )
     steps = scenario.get("steps")
     if not isinstance(steps, list) or not steps:
         raise ValueError("scenario 'steps' must be a non-empty list")
     for index, step in enumerate(steps):
         if not isinstance(step, dict) or "type" not in step:
             raise ValueError(f"step {index}: must be an object with a 'type'")
-        if step["type"] not in STEP_TYPES:
+        step_type = step["type"]
+        if step_type not in STEP_TYPES:
             raise ValueError(
-                f"step {index}: unknown step type {step['type']!r} "
+                f"step {index}: unknown step type {step_type!r} "
                 f"(known: {', '.join(STEP_TYPES)})"
+            )
+        allowed = _COMMON_STEP_KEYS | _STEP_TYPE_KEYS[step_type]
+        unknown = sorted(set(step) - allowed)
+        if unknown:
+            raise ValueError(
+                f"step {index} ({step_type}): unknown key(s): {', '.join(unknown)} "
+                f"(allowed: {', '.join(sorted(allowed))})"
             )
     scenario.setdefault("name", Path(path).stem)
     return scenario
@@ -157,9 +212,8 @@ def _unfilter_scanlines(raw: bytes, width: int, height: int, bpp: int) -> list[b
             cur = bytearray(stride)
             for i in range(stride):
                 left = cur[i - bpp] if i >= bpp else 0
-                up = prev[i]
                 up_left = prev[i - bpp] if i >= bpp else 0
-                cur[i] = (src[i] + _paeth(left, up, up_left)) & 0xFF
+                cur[i] = (src[i] + _paeth(left, prev[i], up_left)) & 0xFF
         else:
             return []
         prev = bytes(cur)
@@ -257,6 +311,7 @@ class ScenarioRunner:
         self._workdir = Path(workdir) if workdir else Path(
             tempfile.mkdtemp(prefix="muos-device-lab-")
         )
+        self._owns_workdir = workdir is None
         self._output_dir = Path(output_dir) if output_dir else None
         self._shots: dict[str, Path] = {}
 
@@ -265,10 +320,12 @@ class ScenarioRunner:
         return self._workdir
 
     def cleanup(self) -> None:
-        shutil.rmtree(self._workdir, ignore_errors=True)
+        if self._owns_workdir:
+            shutil.rmtree(self._workdir, ignore_errors=True)
 
     def run_scenario(self, scenario: dict[str, Any]) -> dict[str, Any]:
         """Run every step; fail fast unless ``continue_on_failure`` is true."""
+        self._shots.clear()
         continue_on_failure = bool(scenario.get("continue_on_failure", False))
         report: dict[str, Any] = {
             "name": scenario.get("name", "scenario"),
@@ -306,6 +363,8 @@ class ScenarioRunner:
             "screenshot": self._step_screenshot,
             "assert_cmd": self._step_assert_cmd,
             "assert_nonblank": self._step_assert_nonblank,
+            "wait_for": self._step_wait_for,
+            "ensure_awake": self._step_ensure_awake,
         }[step_type]
         try:
             extra = handler(step)
@@ -317,12 +376,46 @@ class ScenarioRunner:
             base["detail"] = f"{type(exc).__name__}: {exc}"
         return base
 
+    @staticmethod
+    def _cmd_problems(
+        result: CompletedResult,
+        expected_codes: Any,
+        stdout_regex: Any,
+        stdout_not_regex: Any,
+    ) -> list[str]:
+        """Shared expectation logic for assert_cmd / wait_for (stdout only)."""
+        problems: list[str] = []
+        if expected_codes is not None:
+            allowed: list[int] = (
+                expected_codes if isinstance(expected_codes, list) else [expected_codes]
+            )
+            allowed = [int(code) for code in allowed]
+            if result.exit_code not in allowed:
+                problems.append(
+                    f"exit_code {result.exit_code}, expected one of {allowed}"
+                )
+
+        text = result.stdout
+        if stdout_regex and not re.search(stdout_regex, text):
+            problems.append(f"stdout does not match /{stdout_regex}/")
+        if stdout_not_regex and re.search(stdout_not_regex, text):
+            problems.append(f"stdout matches forbidden /{stdout_not_regex}/")
+        return problems
+
     def _step_press(self, step: dict[str, Any]) -> dict[str, Any]:
         button = step.get("button")
         if not button:
             return {"ok": False, "detail": "press step requires 'button'"}
+        hold_delay = step.get("hold_delay")
+        if hold_delay is None:
+            hold = self.hold_delay
+        else:
+            try:
+                hold = float(hold_delay)
+            except (TypeError, ValueError):
+                return {"ok": False, "detail": f"invalid 'hold_delay': {hold_delay!r}"}
         result = self.client.send_evemu_sequence(
-            self.profile, [button], hold_delay=self.hold_delay
+            self.profile, [button], hold_delay=hold
         )
         return {
             "ok": result.ok,
@@ -335,8 +428,16 @@ class ScenarioRunner:
         buttons = step.get("buttons")
         if not isinstance(buttons, list) or not buttons:
             return {"ok": False, "detail": "combo step requires non-empty 'buttons' list"}
+        hold_delay = step.get("hold_delay")
+        if hold_delay is None:
+            hold = self.hold_delay
+        else:
+            try:
+                hold = float(hold_delay)
+            except (TypeError, ValueError):
+                return {"ok": False, "detail": f"invalid 'hold_delay': {hold_delay!r}"}
         result = self.client.send_evemu_sequence(
-            self.profile, [buttons], hold_delay=self.hold_delay
+            self.profile, [buttons], hold_delay=hold
         )
         return {
             "ok": result.ok,
@@ -368,15 +469,22 @@ class ScenarioRunner:
         if not dest.exists() or dest.stat().st_size == 0:
             return {"ok": False, "name": name, "detail": f"screenshot missing/empty: {dest}"}
         self._shots[name] = dest
+        # When an output dir is configured, the report must point at the
+        # persistent copy, never at the temporary workdir path.
+        reported_path = str(dest)
+        saved_to: str | None = None
         if self._output_dir:
             self._output_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(dest, self._output_dir / dest.name)
+            saved = self._output_dir / dest.name
+            shutil.copy2(dest, saved)
+            reported_path = str(saved)
+            saved_to = str(saved)
         return {
             "ok": True,
             "name": name,
-            "path": str(dest),
-            "saved_to": str(self._output_dir / dest.name) if self._output_dir else None,
-            "detail": f"screenshot '{name}' -> {dest}",
+            "path": reported_path,
+            "saved_to": saved_to,
+            "detail": f"screenshot '{name}' -> {reported_path}",
         }
 
     def _step_assert_cmd(self, step: dict[str, Any]) -> dict[str, Any]:
@@ -394,36 +502,205 @@ class ScenarioRunner:
                 "detail": f"ssh transport/timeout failure (exit {result.exit_code}): {result.tail()}",
             }
 
-        problems: list[str] = []
-        expected_codes = step.get("exit_code", 0)
-        if expected_codes is not None:
-            allowed = (
-                expected_codes
-                if isinstance(expected_codes, list)
-                else [expected_codes]
-            )
-            allowed = [int(code) for code in allowed]
-            if result.exit_code not in allowed:
-                problems.append(
-                    f"exit_code {result.exit_code}, expected one of {allowed}"
-                )
-
-        text = result.stdout
-        stdout_regex = step.get("stdout_regex")
-        if stdout_regex and not re.search(stdout_regex, text):
-            problems.append(f"stdout does not match /{stdout_regex}/")
-        stdout_not_regex = step.get("stdout_not_regex")
-        if stdout_not_regex and re.search(stdout_not_regex, text):
-            problems.append(f"stdout matches forbidden /{stdout_not_regex}/")
-
-        ok = not problems
+        problems = self._cmd_problems(
+            result,
+            step.get("exit_code", 0),
+            step.get("stdout_regex"),
+            step.get("stdout_not_regex"),
+        )
         return {
-            "ok": ok,
+            "ok": not problems,
             "cmd": cmd if isinstance(cmd, str) else list(cmd),
             "exit_code": result.exit_code,
             "detail": "; ".join(problems) if problems else "assert_cmd passed",
             "stdout_tail": (result.stdout or "")[-limit:],
             "stdout_truncated": len(result.stdout or "") > limit,
+        }
+
+    def _step_wait_for(self, step: dict[str, Any]) -> dict[str, Any]:
+        cmd = step.get("cmd")
+        if not cmd:
+            return {"ok": False, "detail": "wait_for step requires 'cmd'"}
+        timeout_raw = step.get("timeout", 10.0)
+        try:
+            timeout_s = float(timeout_raw)
+        except (TypeError, ValueError):
+            return {"ok": False, "detail": f"invalid 'timeout': {timeout_raw!r}"}
+        if not 0.1 <= timeout_s <= 120.0:
+            return {"ok": False, "detail": "timeout must be a number from 0.1 to 120.0"}
+        interval_raw = step.get("interval", 0.25)
+        try:
+            interval_s = float(interval_raw)
+        except (TypeError, ValueError):
+            return {"ok": False, "detail": f"invalid 'interval': {interval_raw!r}"}
+        if not 0.05 <= interval_s <= 10.0:
+            return {"ok": False, "detail": "interval must be a number from 0.05 to 10.0"}
+        limit = step.get("stdout_limit", 200)
+        if type(limit) is not int or not 1 <= limit <= 16384:
+            return {"ok": False, "detail": "stdout_limit must be an integer from 1 to 16384"}
+
+        expected_codes = step.get("exit_code", 0)
+        stdout_regex = step.get("stdout_regex")
+        stdout_not_regex = step.get("stdout_not_regex")
+        cmd_report = cmd if isinstance(cmd, str) else list(cmd)
+
+        started = time.monotonic()
+        deadline = started + timeout_s
+        attempts = 0
+        result: CompletedResult | None = None
+        last_detail = "no probe completed"
+        while True:
+            attempts += 1
+            result = self.client.run(cmd)
+            if result.exit_code in (124, 255):
+                last_detail = (
+                    f"ssh transport/timeout failure (exit {result.exit_code}): {result.tail()}"
+                )
+            else:
+                problems = self._cmd_problems(
+                    result, expected_codes, stdout_regex, stdout_not_regex
+                )
+                last_detail = "; ".join(problems) if problems else ""
+                if not problems:
+                    return {
+                        "ok": True,
+                        "cmd": cmd_report,
+                        "attempts": attempts,
+                        "elapsed_s": round(time.monotonic() - started, 3),
+                        "exit_code": result.exit_code,
+                        "stdout_tail": (result.stdout or "")[-limit:],
+                        "stdout_truncated": len(result.stdout or "") > limit,
+                        "detail": f"wait_for passed after {attempts} attempt(s)",
+                    }
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(interval_s, remaining))
+
+        last_exit = result.exit_code if result is not None else 124
+        last_stdout = result.stdout if result is not None else ""
+        if result is not None and result.exit_code in (124, 255):
+            detail = (
+                f"wait_for timed out after {timeout_s}s "
+                f"(last probe: ssh transport/timeout failure, exit {result.exit_code})"
+            )
+        else:
+            detail = (
+                f"wait_for timed out after {timeout_s}s: "
+                f"{last_detail or 'expectations not met'}"
+            )
+        return {
+            "ok": False,
+            "cmd": cmd_report,
+            "attempts": attempts,
+            "elapsed_s": round(time.monotonic() - started, 3),
+            "exit_code": last_exit,
+            "stdout_tail": (last_stdout or "")[-limit:],
+            "stdout_truncated": len(last_stdout or "") > limit,
+            "detail": detail,
+        }
+
+    def _step_ensure_awake(self, step: dict[str, Any]) -> dict[str, Any]:
+        button = step.get("button") or "B"
+        timeout_raw = step.get("timeout", 3.0)
+        try:
+            timeout_s = float(timeout_raw)
+        except (TypeError, ValueError):
+            return {"ok": False, "button": button, "detail": f"invalid 'timeout': {timeout_raw!r}"}
+        if not 0.2 <= timeout_s <= 30.0:
+            return {"ok": False, "button": button, "detail": "timeout must be a number from 0.2 to 30.0"}
+        settle_raw = step.get("settle", 0.2)
+        try:
+            settle_s = float(settle_raw)
+        except (TypeError, ValueError):
+            return {"ok": False, "button": button, "detail": f"invalid 'settle': {settle_raw!r}"}
+        if not 0.0 <= settle_s <= 5.0:
+            return {"ok": False, "button": button, "detail": "settle must be a number from 0.0 to 5.0"}
+
+        started = time.monotonic()
+
+        def probe() -> CompletedResult:
+            return self.client.run(_MUOS_AWAKE_PROBE)
+
+        def is_awake(result: CompletedResult) -> bool:
+            return result.exit_code == 0 and (result.stdout or "").strip() == "AWAKE"
+
+        attempts = 1
+        result = probe()
+        if result.exit_code in (124, 255):
+            return {
+                "ok": False,
+                "button": button,
+                "woke": False,
+                "attempts": attempts,
+                "elapsed_s": round(time.monotonic() - started, 3),
+                "detail": (
+                    f"awake probe transport/timeout failure "
+                    f"(exit {result.exit_code}): {result.tail()}"
+                ),
+            }
+        if is_awake(result):
+            return {
+                "ok": True,
+                "button": button,
+                "woke": False,
+                "attempts": attempts,
+                "elapsed_s": round(time.monotonic() - started, 3),
+                "detail": "device already awake",
+            }
+
+        press = self.client.send_evemu_sequence(
+            self.profile, [button], hold_delay=self.hold_delay
+        )
+        if not press.ok:
+            return {
+                "ok": False,
+                "button": button,
+                "woke": False,
+                "attempts": attempts,
+                "elapsed_s": round(time.monotonic() - started, 3),
+                "detail": f"wake press failed (exit {press.exit_code}): {press.tail()}",
+            }
+
+        deadline = time.monotonic() + timeout_s
+        while True:
+            attempts += 1
+            result = probe()
+            if result.exit_code in (124, 255):
+                return {
+                    "ok": False,
+                    "button": button,
+                    "woke": False,
+                    "attempts": attempts,
+                    "elapsed_s": round(time.monotonic() - started, 3),
+                    "detail": (
+                        f"awake probe transport/timeout failure "
+                        f"(exit {result.exit_code}): {result.tail()}"
+                    ),
+                }
+            if is_awake(result):
+                if settle_s > 0.0:
+                    time.sleep(settle_s)
+                return {
+                    "ok": True,
+                    "button": button,
+                    "woke": True,
+                    "attempts": attempts,
+                    "elapsed_s": round(time.monotonic() - started, 3),
+                    "detail": f"device woke after {attempts} probe attempt(s)",
+                }
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            time.sleep(min(_AWAKE_POLL_INTERVAL, remaining))
+
+        return {
+            "ok": False,
+            "button": button,
+            "woke": False,
+            "attempts": attempts,
+            "elapsed_s": round(time.monotonic() - started, 3),
+            "detail": f"device still idle/blank after {timeout_s}s",
         }
 
     def _step_assert_nonblank(self, step: dict[str, Any]) -> dict[str, Any]:

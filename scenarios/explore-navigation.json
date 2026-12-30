@@ -3,16 +3,35 @@
   "output_dir": "artifacts/explore-navigation",
   "steps": [
     {
+      "type": "ensure_awake"
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "pgrep",
+        "-x",
+        "muxlaunch"
+      ]
+    },
+    {
       "type": "press",
       "button": "A"
     },
     {
-      "type": "sleep",
-      "seconds": 1.2
+      "type": "wait_for",
+      "cmd": [
+        "pgrep",
+        "-x",
+        "muxplore"
+      ]
     },
     {
       "type": "screenshot",
       "as": "01_system_first"
+    },
+    {
+      "type": "assert_nonblank",
+      "screenshot": "01_system_first"
     },
     {
       "type": "press",
@@ -33,6 +52,23 @@
     {
       "type": "press",
       "button": "B"
+    },
+    {
+      "type": "wait_for",
+      "cmd": [
+        "pgrep",
+        "-x",
+        "muxlaunch"
+      ]
+    },
+    {
+      "type": "assert_cmd",
+      "cmd": [
+        "pgrep",
+        "-x",
+        "muxplore"
+      ],
+      "exit_code": 1
     }
   ]
 }

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import struct
+import subprocess
 import zlib
 from pathlib import Path
 from typing import Any
@@ -14,6 +17,7 @@ from muos_device_lab import (
     ScenarioRunner,
     SSHError,
     check_png_nonblank,
+    cli,
     get_profile,
     list_profiles,
     parse_button_spec,
@@ -45,6 +49,26 @@ def _varied_png() -> bytes:
     row_a = bytes([12, 34, 56, 200, 10, 20, 12, 34, 56, 200, 10, 20])
     row_b = bytes([99, 88, 77, 10, 200, 30, 99, 88, 77, 10, 200, 30])
     return _make_png(4, 4, [row_a, row_b, row_a, row_b])
+
+
+class _FakeClock:
+    """Deterministic monotonic() replacement; advances by step on each call."""
+
+    def __init__(self, step: float = 0.1) -> None:
+        self.now = 0.0
+        self.step = step
+
+    def monotonic(self) -> float:
+        value = self.now
+        self.now += self.step
+        return value
+
+
+def _patch_clock(monkeypatch: pytest.MonkeyPatch, step: float = 0.1) -> _FakeClock:
+    clock = _FakeClock(step)
+    monkeypatch.setattr("muos_device_lab.runner.time.monotonic", clock.monotonic)
+    monkeypatch.setattr("muos_device_lab.runner.time.sleep", lambda _: None)
+    return clock
 
 
 class FakeSSHClient(SafeSSHClient):
@@ -85,6 +109,66 @@ class FakeSSHClient(SafeSSHClient):
         return out
 
 
+class _SeqClient(SafeSSHClient):
+    """Returns a scripted sequence of results, then exit 1 forever."""
+
+    def __init__(self, results: list[CompletedResult]) -> None:
+        super().__init__(host="192.0.2.10")
+        self.results = list(results)
+        self.calls: list[Any] = []
+        self.evemu_calls: list[Any] = []
+
+    def run(self, cmd: Any, timeout: int | None = None) -> CompletedResult:
+        self.calls.append(cmd)
+        if self.results:
+            return self.results.pop(0)
+        return CompletedResult(1, "", "")
+
+    def send_evemu_sequence(self, profile: Any, events: Any, **kwargs: Any) -> CompletedResult:
+        self.evemu_calls.append(events)
+        return CompletedResult(0, "", "")
+
+
+class _DoctorClient(FakeSSHClient):
+    def __init__(
+        self,
+        *,
+        uname_ok: bool = True,
+        version: str = "2606.0",
+        board: str = "rg40xx-h",
+        fb0_stdout: str = "123:muxlaunch\n",
+        idle_exit: int = 1,
+    ) -> None:
+        super().__init__()
+        self.uname_ok = uname_ok
+        self.version = version
+        self.board = board
+        self.fb0_stdout = fb0_stdout
+        self.idle_exit = idle_exit
+
+    def run(self, cmd: Any, timeout: int | None = None) -> CompletedResult:
+        self.calls.append(cmd)
+        line = str(cmd)
+        if line.startswith("for fd in"):
+            return CompletedResult(0, self.fb0_stdout, "")
+        if line.startswith("if [ -e /tmp/mux_blank ]"):
+            return CompletedResult(self.idle_exit, "", "")
+        if isinstance(cmd, list) and cmd[:2] == ["cat", "/opt/muos/config/system/version"]:
+            return CompletedResult(0, self.version + "\n", "")
+        if isinstance(cmd, list) and cmd[:2] == ["cat", "/opt/muos/device/config/board/name"]:
+            return CompletedResult(0, self.board + "\n", "")
+        if line == "uname -a":
+            return CompletedResult(0 if self.uname_ok else 1, "Linux muos", "")
+        return CompletedResult(0, "", "")
+
+
+def _run_doctor(
+    monkeypatch: pytest.MonkeyPatch, client: _DoctorClient, profile_name: str
+) -> int:
+    monkeypatch.setattr(cli, "_client_from_args", lambda args: client)
+    return cli.cmd_doctor(argparse.Namespace(profile=profile_name))
+
+
 def test_builtin_profiles_and_button_specs() -> None:
     names = list_profiles()
     assert "rg40xx-h" in names
@@ -116,6 +200,31 @@ def test_png_nonblank_checker(tmp_path: Path) -> None:
     assert check_png_nonblank(varied)[0] is True
     assert check_png_nonblank(solid)[0] is False
     assert check_png_nonblank(bad)[0] is False
+
+
+def test_stdlib_png_unfilter_average_and_paeth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import struct
+    import zlib
+
+    import muos_device_lab.runner as runner_mod
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    monkeypatch.setattr(runner_mod, "Image", None)
+    for ftype in (3, 4):
+        raw = bytes([ftype, 10, 20, 30, 40, 50, 60, ftype, 5, 6, 7, 8, 9, 10])
+        ihdr = struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)
+        png = (
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw))
+            + chunk(b"IEND", b"")
+        )
+        path = tmp_path / f"filter_{ftype}.png"
+        path.write_bytes(png)
+        ok, detail = check_png_nonblank(path)
+        assert ok is True, f"filter {ftype} failed: {detail}"
 
 
 def test_scenario_runner_end_to_end(tmp_path: Path) -> None:
@@ -200,6 +309,31 @@ def test_ssh_rejects_bad_host_user_and_quotes_remote_args(monkeypatch: pytest.Mo
     assert "'hello; rm -rf /'" in captured[0][-1]
 
 
+def test_ssh_decodes_non_utf8_output_safely(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured_kwargs: list[dict[str, Any]] = []
+
+    class _CP:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(argv: list[str], **kwargs: Any) -> _CP:
+        captured_kwargs.append(kwargs)
+        raw = b"bad \xff\xfe bytes"
+        result = _CP()
+        result.stdout = raw.decode(kwargs.get("encoding") or "utf-8", kwargs.get("errors"))
+        result.stderr = raw.decode(kwargs.get("encoding") or "utf-8", kwargs.get("errors"))
+        return result
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    client = SafeSSHClient(host="192.0.2.50")
+    result = client.run("echo hi")
+    assert "\ufffd" in result.stdout
+    assert "\ufffd" in result.stderr
+    assert captured_kwargs[0]["encoding"] == "utf-8"
+    assert captured_kwargs[0]["errors"] == "replace"
+
+
 def test_cli_profiles_json(capsys: pytest.CaptureFixture[str]) -> None:
     rc = main(["profiles", "--json"])
     assert rc == 0
@@ -249,7 +383,6 @@ def test_v011_regressions() -> None:
         client.send_evemu_sequence(get_profile("rg40xx-h"), ["A"], hold_delay="0; reboot")  # type: ignore[arg-type]
 
 
-
 def test_supernova_profile_preserves_legacy_mapping() -> None:
     old = get_profile("rg40xx-h")
     new = get_profile("rg40xx-h-supernova-2612")
@@ -265,12 +398,12 @@ def test_supernova_profile_preserves_legacy_mapping() -> None:
 def test_menu_smoke_requires_process_transitions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from muos_device_lab.runner import load_scenario
 
-    monkeypatch.setattr("muos_device_lab.runner.time.sleep", lambda _: None)
+    _patch_clock(monkeypatch, step=0.5)
     scenario = load_scenario(Path(__file__).parents[1] / "scenarios/menu-smoke.json")
 
     class MenuClient(FakeSSHClient):
         def __init__(self, transitions: bool) -> None:
-            super().__init__()
+            super().__init__(cmd_stdout="AWAKE\n")
             self.process = "muxlaunch"
             self.transitions = transitions
 
@@ -336,6 +469,296 @@ def test_assert_cmd_stdout_limit_is_bounded_and_reports_truncation(tmp_path: Pat
     assert report["steps"][0]["stdout_tail"] == "6789"
     assert report["steps"][0]["stdout_truncated"] is True
     runner.cleanup()
+
+
+def test_evemu_sequence_generates_exact_remote_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    profile = get_profile("rg40xx-h")
+    dev = profile.input_device
+    client = SafeSSHClient(host="192.0.2.50")
+    captured: list[str] = []
+
+    def fake_run(cmd: Any, timeout: int | None = None) -> CompletedResult:
+        captured.append(str(cmd))
+        return CompletedResult(0, "", "")
+
+    monkeypatch.setattr(client, "run", fake_run)
+
+    client.send_evemu_sequence(profile, ["A"])
+    assert captured[-1] == (
+        "{ "
+        f"evemu-event {dev} --type EV_KEY --code BTN_EAST --value 1 --sync && sleep 0.050; "
+        "_rc=$?; _rel=0; "
+        f"evemu-event {dev} --type EV_KEY --code BTN_EAST --value 0 --sync || _rel=1; "
+        "if [ $_rc -ne 0 ]; then (exit $_rc); elif [ $_rel -ne 0 ]; then (exit 1); fi; }"
+    )
+
+    client.send_evemu_sequence(profile, [["MENU", "START"]])
+    assert captured[-1] == (
+        "{ "
+        f"evemu-event {dev} --type EV_KEY --code BTN_MODE --value 1 --sync && "
+        f"evemu-event {dev} --type EV_KEY --code BTN_START --value 1 --sync && sleep 0.050; "
+        "_rc=$?; _rel=0; "
+        f"evemu-event {dev} --type EV_KEY --code BTN_MODE --value 0 --sync || _rel=1; "
+        f"evemu-event {dev} --type EV_KEY --code BTN_START --value 0 --sync || _rel=1; "
+        "if [ $_rc -ne 0 ]; then (exit $_rc); elif [ $_rel -ne 0 ]; then (exit 1); fi; }"
+    )
+
+
+def test_evemu_release_failure_propagates_exit_code(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    profile = get_profile("rg40xx-h")
+    client = SafeSSHClient(host="192.0.2.50")
+    captured: list[str] = []
+
+    def fake_run(cmd: Any, timeout: int | None = None) -> CompletedResult:
+        captured.append(str(cmd))
+        return CompletedResult(0, "", "")
+
+    monkeypatch.setattr(client, "run", fake_run)
+    client.send_evemu_sequence(profile, ["A"])
+    client.send_evemu_sequence(profile, [["MENU", "START"]])
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    stub = bindir / "evemu-event"
+    env = dict(os.environ)
+    env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
+
+    # Release (value 0) fails: the chain must exit 1 even though press succeeded.
+    stub.write_text(
+        "#!/bin/sh\nprev=\"\"\nfor arg in \"$@\"; do\n"
+        "  if [ \"$prev\" = \"--value\" ] && [ \"$arg\" = \"0\" ]; then exit 3; fi\n"
+        "  prev=\"$arg\"\ndone\nexit 0\n"
+    )
+    stub.chmod(0o755)
+    proc = subprocess.run(["sh", "-c", captured[0]], capture_output=True, text=True, env=env)  # noqa: S603
+    assert proc.returncode == 1
+    proc = subprocess.run(["sh", "-c", captured[1]], capture_output=True, text=True, env=env)  # noqa: S603
+    assert proc.returncode == 1
+
+    # Press (value 1) fails: the press exit code propagates unchanged.
+    stub.write_text(
+        "#!/bin/sh\nprev=\"\"\nfor arg in \"$@\"; do\n"
+        "  if [ \"$prev\" = \"--value\" ] && [ \"$arg\" = \"1\" ]; then exit 3; fi\n"
+        "  prev=\"$arg\"\ndone\nexit 0\n"
+    )
+    proc = subprocess.run(["sh", "-c", captured[0]], capture_output=True, text=True, env=env)  # noqa: S603
+    assert proc.returncode == 3
+
+
+def test_load_scenario_rejects_unknown_step_and_top_level_keys(tmp_path: Path) -> None:
+    from muos_device_lab.runner import load_scenario
+
+    bad_step = tmp_path / "bad-step.json"
+    bad_step.write_text(
+        json.dumps({"steps": [{"type": "assert_cmd", "cmd": ["true"], "stdout_regexp": "x"}]})
+    )
+    with pytest.raises(ValueError, match="unknown key"):
+        load_scenario(bad_step)
+
+    bad_top = tmp_path / "bad-top.json"
+    bad_top.write_text(
+        json.dumps({"steps": [{"type": "press", "button": "A"}], "extra": 1})
+    )
+    with pytest.raises(ValueError, match="unknown top-level key"):
+        load_scenario(bad_top)
+
+
+def test_load_scenario_accepts_all_repo_scenarios() -> None:
+    from muos_device_lab.runner import load_scenario
+
+    base = Path(__file__).parents[1] / "scenarios"
+    for name in (
+        "menu-smoke.json",
+        "explore-navigation.json",
+        "retroarch-launch-exit.json",
+        "volume-observe.json",
+    ):
+        scenario = load_scenario(base / name)
+        assert scenario["steps"]
+
+
+def test_wait_for_succeeds_on_second_poll(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _patch_clock(monkeypatch, step=0.3)
+    client = _SeqClient([CompletedResult(1, "", ""), CompletedResult(0, "42\n", "")])
+    runner = ScenarioRunner(client, get_profile("rg40xx-h"), output_dir=tmp_path)
+    report = runner.run_scenario(
+        {"steps": [{"type": "wait_for", "cmd": ["pgrep", "-x", "x"], "interval": 0.05}]}
+    )
+    assert report["passed"] is True
+    step = report["steps"][0]
+    assert step["attempts"] == 2
+    assert step["stdout_tail"] == "42\n"
+
+
+def test_wait_for_times_out_cleanly(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _patch_clock(monkeypatch, step=0.2)
+    client = _SeqClient([CompletedResult(1, "still down\n", "")] * 30)
+    runner = ScenarioRunner(client, get_profile("rg40xx-h"), output_dir=tmp_path)
+    report = runner.run_scenario(
+        {
+            "steps": [
+                {
+                    "type": "wait_for",
+                    "cmd": ["pgrep", "-x", "x"],
+                    "timeout": 0.5,
+                    "interval": 0.05,
+                }
+            ]
+        }
+    )
+    assert report["passed"] is False
+    step = report["steps"][0]
+    assert step["ok"] is False
+    assert step["attempts"] >= 2
+    assert "timed out after 0.5s" in step["detail"]
+
+
+def test_wait_for_rejects_invalid_timeout_and_interval(tmp_path: Path) -> None:
+    client = _SeqClient([])
+    runner = ScenarioRunner(client, get_profile("rg40xx-h"), output_dir=tmp_path)
+    cases = (
+        ({"type": "wait_for", "cmd": ["true"], "timeout": "abc"}, "invalid 'timeout'"),
+        ({"type": "wait_for", "cmd": ["true"], "timeout": 0.05}, "timeout must be a number"),
+        ({"type": "wait_for", "cmd": ["true"], "interval": "x"}, "invalid 'interval'"),
+        ({"type": "wait_for", "cmd": ["true"], "interval": 20}, "interval must be a number"),
+    )
+    for step, fragment in cases:
+        report = runner.run_scenario({"steps": [step]})
+        assert report["passed"] is False
+        assert fragment in report["steps"][0]["detail"]
+
+
+def test_ensure_awake_sends_no_press_when_awake(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _patch_clock(monkeypatch)
+    client = _SeqClient([CompletedResult(0, "AWAKE\n", "")])
+    runner = ScenarioRunner(client, get_profile("rg40xx-h"), output_dir=tmp_path)
+    report = runner.run_scenario({"steps": [{"type": "ensure_awake"}]})
+    assert report["passed"] is True
+    step = report["steps"][0]
+    assert step["woke"] is False
+    assert step["attempts"] == 1
+    assert client.evemu_calls == []
+
+
+def test_ensure_awake_presses_once_and_polls_until_awake(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_clock(monkeypatch, step=0.1)
+    client = _SeqClient([CompletedResult(0, "BLANK\n", ""), CompletedResult(0, "AWAKE\n", "")])
+    runner = ScenarioRunner(client, get_profile("rg40xx-h"), output_dir=tmp_path)
+    report = runner.run_scenario({"steps": [{"type": "ensure_awake"}]})
+    assert report["passed"] is True
+    step = report["steps"][0]
+    assert step["woke"] is True
+    assert step["attempts"] == 2
+    assert client.evemu_calls == [["B"]]
+
+
+def test_ensure_awake_fails_when_stuck_idle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _patch_clock(monkeypatch, step=0.2)
+    client = _SeqClient([CompletedResult(0, "BLANK\n", "")] * 30)
+    runner = ScenarioRunner(client, get_profile("rg40xx-h"), output_dir=tmp_path)
+    report = runner.run_scenario(
+        {"steps": [{"type": "ensure_awake", "timeout": 0.5}]}
+    )
+    assert report["passed"] is False
+    step = report["steps"][0]
+    assert step["woke"] is False
+    assert "still idle/blank after 0.5s" in step["detail"]
+    assert client.evemu_calls == [["B"]]
+
+
+def test_runner_resets_shots_keeps_caller_workdir_and_reports_output_paths(
+    tmp_path: Path,
+) -> None:
+    client = FakeSSHClient()
+    workdir = tmp_path / "wd"
+    out = tmp_path / "out"
+    runner = ScenarioRunner(client, get_profile("rg40xx-h"), workdir=workdir, output_dir=out)
+
+    first = runner.run_scenario(
+        {
+            "name": "first",
+            "steps": [
+                {"type": "screenshot", "as": "a"},
+                {"type": "assert_nonblank", "screenshot": "a"},
+            ],
+        }
+    )
+    assert first["passed"] is True
+    assert first["steps"][0]["path"] == str(out / "a.png")
+    assert first["steps"][0]["saved_to"] == str(out / "a.png")
+
+    second = runner.run_scenario(
+        {"name": "second", "steps": [{"type": "assert_nonblank", "screenshot": "a"}]}
+    )
+    assert second["passed"] is False
+    assert "no screenshot named" in second["steps"][0]["detail"]
+
+    runner.cleanup()
+    assert workdir.exists()
+
+    owned = ScenarioRunner(FakeSSHClient(), get_profile("rg40xx-h"))
+    owned_dir = owned.workdir
+    owned.run_scenario({"name": "owned", "steps": [{"type": "sleep", "seconds": 0.0}]})
+    owned.cleanup()
+    assert not owned_dir.exists()
+
+
+def test_doctor_missing_profile_file_fails_cleanly(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    rc = main(["doctor", "--host", "192.0.2.50", "--profile", str(tmp_path / "missing.json")])
+    assert rc in (cli.EXIT_FAILURE, cli.EXIT_USAGE)
+    err = capsys.readouterr().err
+    assert "Traceback" not in err
+    assert err.startswith("error:")
+
+
+def test_doctor_stops_early_when_uname_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = _DoctorClient(uname_ok=False)
+    rc = _run_doctor(monkeypatch, client, "rg40xx-h")
+    out = capsys.readouterr().out
+    assert rc == cli.EXIT_FAILURE
+    assert client.calls == ["uname -a"]
+    assert "skipping remaining checks" in out
+
+
+def test_doctor_profile_version_mismatch_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = _DoctorClient(version="2612.0")
+    assert _run_doctor(monkeypatch, client, "rg40xx-h") == cli.EXIT_FAILURE
+    assert "rg40xx-h-supernova-2612" in capsys.readouterr().out
+
+    client = _DoctorClient(version="2606.0")
+    assert _run_doctor(monkeypatch, client, "rg40xx-h-supernova-2612") == cli.EXIT_FAILURE
+    assert "legacy A/B mapping" in capsys.readouterr().out
+
+
+def test_doctor_passes_for_matching_supernova(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = _DoctorClient(version="2612.0")
+    assert _run_doctor(monkeypatch, client, "rg40xx-h-supernova-2612") == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "all checks passed" in out
+
+
+def test_doctor_fb0_holder_and_idle_checks(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    both = _DoctorClient(fb0_stdout="10:muxmessage\n20:muxlaunch\n")
+    assert _run_doctor(monkeypatch, both, "rg40xx-h") == cli.EXIT_FAILURE
+    assert "muxmessage holds /dev/fb0" in capsys.readouterr().out
+
+    warn = _DoctorClient(fb0_stdout="10:muxlaunch\n20:muxplore\n")
+    assert _run_doctor(monkeypatch, warn, "rg40xx-h") == cli.EXIT_OK
+    assert "held by multiple processes" in capsys.readouterr().out
+
+    idle = _DoctorClient(idle_exit=0)
+    assert _run_doctor(monkeypatch, idle, "rg40xx-h") == cli.EXIT_OK
+    assert "device idle or screen blank" in capsys.readouterr().out
 
 
 def test_volume_observation_continues_after_missing_mixer(

@@ -19,6 +19,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from .profiles import DeviceProfile, EventSpec
+
 DEFAULT_CONNECT_TIMEOUT = 10
 DEFAULT_COMMAND_TIMEOUT = 30
 REMOTE_TMP_PREFIX = "muos-device-lab"
@@ -128,7 +130,9 @@ class SafeSSHClient:
         """Run one remote command.
 
         ``cmd`` may be an argv list (each element is quoted) or an already
-        shell-quoted string. Never uses ``shell=True`` locally.
+        shell-quoted string. Never uses ``shell=True`` locally. Output is
+        decoded as UTF-8 with replacement so non-UTF-8 remote bytes never
+        raise ``UnicodeDecodeError``.
         """
         argv = self._ssh_base() + ["--", self.target, self._remote_line(cmd)]
         effective = timeout or self.command_timeout
@@ -136,7 +140,8 @@ class SafeSSHClient:
             proc = subprocess.run(
                 argv,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=effective,
             )
         except subprocess.TimeoutExpired:
@@ -148,12 +153,12 @@ class SafeSSHClient:
     # -- evemu input ---------------------------------------------------------
 
     @staticmethod
-    def _spec_argv_str(profile, spec) -> str:
+    def _spec_argv_str(profile: DeviceProfile, spec: EventSpec) -> str:
         return quote_argv(spec.to_argv(profile.input_device))
 
     def send_evemu_sequence(
         self,
-        profile,
+        profile: DeviceProfile,
         events: Sequence[str | Sequence[str]],
         hold_delay: float = 0.05,
         inter_delay: float = 0.05,
@@ -165,6 +170,10 @@ class SafeSSHClient:
         released) or a list of names pressed *simultaneously* (all pressed,
         held for ``hold_delay``, all released). Groups run in order with
         ``inter_delay`` seconds between them.
+
+        Release events are always emitted, and their exit codes are tracked
+        alongside the press exit code: a failed release propagates a non-zero
+        exit code even when press/sleep succeeded.
 
         Returns the CompletedResult of the remote command chain.
         """
@@ -197,15 +206,22 @@ class SafeSSHClient:
                 down_parts.append(self._spec_argv_str(profile, specs[0]))
                 up_parts.append(self._spec_argv_str(profile, specs[-1]))
             down_chain = " && ".join(down_parts + [f"sleep {hold_s:.3f}"])
-            up_chain = "; ".join(up_parts)
-            # Always emit release events even if a press or sleep fails.
-            segments.append(f"{{ {down_chain}; _rc=$?; {up_chain}; (exit $_rc); }}")
+            # Always emit release events even if a press or sleep fails, and
+            # track release exit codes so any failed release propagates a
+            # non-zero exit code even when press/sleep succeeded.
+            release_chain = "; ".join(f"{part} || _rel=1" for part in up_parts)
+            segments.append(
+                "{ "
+                f"{down_chain}; _rc=$?; _rel=0; {release_chain}; "
+                "if [ $_rc -ne 0 ]; then (exit $_rc); "
+                "elif [ $_rel -ne 0 ]; then (exit 1); fi; }"
+            )
 
         return self.run(" && ".join(segments), timeout=timeout)
 
     # -- screenshots ------------------------------------------------------------
 
-    def capture_screenshot(self, profile, local_path: str | Path, timeout: int | None = None) -> Path:
+    def capture_screenshot(self, profile: DeviceProfile, local_path: str | Path, timeout: int | None = None) -> Path:
         """Capture the device screen into ``local_path``.
 
         Runs ``profile.screen_cmd <remote-tmp>`` (unique ``/tmp`` path),
@@ -230,7 +246,11 @@ class SafeSSHClient:
             ]
             try:
                 proc = subprocess.run(
-                    scp_argv, capture_output=True, text=True, timeout=effective
+                    scp_argv,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=effective,
                 )
             except subprocess.TimeoutExpired as exc:
                 raise SSHError(f"scp timed out after {effective}s") from exc

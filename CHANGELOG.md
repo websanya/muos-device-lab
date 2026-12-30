@@ -2,6 +2,22 @@
 
 All notable changes to `muos-device-lab` are documented in this file.
 
+## [0.2.1], 2026-12-30
+
+### Added
+- `wait_for` step type: polls a command with the same expectations as `assert_cmd` (`exit_code`, `stdout_regex`, `stdout_not_regex`, `stdout_limit`) until the expectations pass or the deadline expires, with configurable `timeout` (0.1 to 120.0) and `interval` (0.05 to 10.0) (#13).
+- `ensure_awake` step type: read-only muOS idle/blank probe (`/run/muos/idle_state`, `/tmp/mux_blank`) that wakes the device with a single button press when needed and polls until awake (#13).
+- `doctor` now reads the muOS version and board name and fails when the version prefix and profile mapping disagree (2612 and newer need `rg40xx-h-supernova-2612`, 2601/2606 need `rg40xx-h`), lists `/dev/fb0` holders (failing when `muxmessage` holds it alongside a mux frontend), and warns when the device reports idle or blank state. A failed `uname` stops the remaining checks early (#13).
+- Strict scenario validation: unknown top-level keys and unknown per-step keys (for example a misspelled `stdout_regexp`) are rejected at load time (#13).
+- Deterministic tests for the exact generated remote `evemu-event` command strings, release-failure exit-code propagation, non-UTF-8 output decoding, doctor profile/fb0/idle checks, `wait_for`, `ensure_awake`, screenshot state reset, workdir ownership, and repo scenario loading (#13).
+
+### Changed
+- `send_evemu_sequence` now tracks release exit codes: a failed release propagates a non-zero exit code even when press and sleep succeeded (#13).
+- `SafeSSHClient` decodes remote stdout/stderr as UTF-8 with replacement, so non-UTF-8 device bytes never raise `UnicodeDecodeError` (#13).
+- `ScenarioRunner.cleanup()` only removes workdirs it created; caller-supplied workdirs are preserved (#13).
+- Screenshot steps report the persistent `output_dir` copy path in the report when an output dir is configured (#13).
+- `menu-smoke.json`, `explore-navigation.json`, and `retroarch-launch-exit.json` start with `ensure_awake` and replace fixed sleeps with `wait_for` wherever process transitions are expected (#13).
+
 ## [0.2.0], 2026-12-30
 
 ### Added
