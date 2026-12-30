@@ -48,15 +48,32 @@ muos-device-lab run scenarios/menu-smoke.json --profile rg40xx-h --json
 | Profile | Input node | Resolution | Status |
 |---|---|---|---|
 | `rg40xx-h` | `/dev/muinput/h700-source` | `640x480` | Verified on muOS 2606.0 |
-| `rg35xx-plus` | `/dev/muinput/h700-source` | `640x480` | Template |
+| `rg40xx-h-supernova-2612` | `/dev/muinput/h700-source` | `640x480` | Verified on muOS 2612 (A=BTN_SOUTH, B=BTN_EAST) |
+| `rg35xx-plus` | `/dev/input/event0` | `640x480` | Template |
 
 Pass `--profile /path/to/custom-profile.json` to define other handhelds or custom button maps.
 
 ## Example scenarios
 
-- [`scenarios/menu-smoke.json`](scenarios/menu-smoke.json) captures the main menu, opens Explore Content, verifies a non-blank screen, and returns cleanly.
+- [`scenarios/menu-smoke.json`](scenarios/menu-smoke.json) checks the `muxlaunch` to `muxplore` transition and back, with screenshots. Wake the device, open the main menu and select Explore Content before starting. On RG40XX H with Supernova 2612 use `--profile rg40xx-h-supernova-2612`.
+- [`scenarios/volume-observe.json`](scenarios/volume-observe.json) reads the muOS reported and saved volume alongside ALSA `audiocodec` mixer state three times on RG40XX H with Supernova 2612. This reads the built-in output, not external audio outputs. Run it explicitly with `--json` after boot, with playback stopped and headphones disconnected. It does not reboot or change settings. Compare the output with the expected setting manually; an unavailable mixer, an unavailable `audiocodec` card, or truncated output cannot establish the volume.
 - [`scenarios/explore-navigation.json`](scenarios/explore-navigation.json) steps through Explore Content systems and captures comparison screenshots.
 - [`scenarios/retroarch-launch-exit.json`](scenarios/retroarch-launch-exit.json) launches a title, verifies `retroarch` is active, exits via `MENU+START` twice, and verifies return to frontend.
+
+For `assert_cmd`, `stdout_limit` can be an integer from 1 to 16384; the default is 200 characters. Reports flag truncated output.
+
+## USB host snapshots
+
+Use a known low-power USB device with a known VID:PID. Disconnect charging before connecting USB peripherals. Record snapshots before connection, immediately after connection, after 30 seconds, and after disconnection. Replace `1234:abcd` with the peripheral VID:PID.
+
+```bash
+muos-device-lab usb-snapshot --target 1234:abcd --phase before
+muos-device-lab usb-snapshot --target 1234:abcd --phase connected
+muos-device-lab usb-snapshot --target 1234:abcd --phase connected
+muos-device-lab usb-snapshot --target 1234:abcd --phase after
+```
+
+Compare the JSON reports. The target should be absent, present in both connected snapshots, then absent. `not_enumerated` means the target was not observed, and `no_active_host_bus`, `source_unavailable`, or `transport_error` means the observation is incomplete. A snapshot does not decide whether a test passed. USB roles and UDC state are included when exposed by sysfs. Device serial numbers and storage contents are not read. This inventory does not diagnose descriptor errors or verify the device function.
 
 ## Development
 
