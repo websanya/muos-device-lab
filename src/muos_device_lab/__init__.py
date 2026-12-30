@@ -11,7 +11,7 @@ from .profiles import (
 from .runner import ScenarioRunner, check_png_nonblank, load_scenario, run_scenario_file
 from .ssh import CompletedResult, SafeSSHClient, SSHError
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "CompletedResult",

@@ -3,6 +3,9 @@
   "output_dir": "artifacts/menu-smoke",
   "steps": [
     {
+      "type": "ensure_awake"
+    },
+    {
       "type": "assert_cmd",
       "cmd": [
         "pgrep",
@@ -32,11 +35,7 @@
       "button": "A"
     },
     {
-      "type": "sleep",
-      "seconds": 1.2
-    },
-    {
-      "type": "assert_cmd",
+      "type": "wait_for",
       "cmd": [
         "pgrep",
         "-x",
@@ -65,11 +64,7 @@
       "button": "B"
     },
     {
-      "type": "sleep",
-      "seconds": 0.8
-    },
-    {
-      "type": "assert_cmd",
+      "type": "wait_for",
       "cmd": [
         "pgrep",
         "-x",
