@@ -205,6 +205,15 @@ _register(replace(
     name="rg40xx-h-supernova-2612",
     buttons={**_legacy.buttons, "A": key_button("BTN_SOUTH"), "B": key_button("BTN_EAST")},
 ))
+_register(replace(
+    _legacy,
+    name="rg40xx-h-andromeda-2606",
+    buttons={
+        **_legacy.buttons,
+        "A": key_button("BTN_EAST"),
+        "B": key_button("BTN_SOUTH"),
+    },
+))
 _register(_rg35xx_plus())
 
 

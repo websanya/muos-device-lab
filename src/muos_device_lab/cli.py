@@ -44,10 +44,10 @@ exit 1"""
 def _common_parser(*, suppress_defaults: bool = False) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(add_help=False)
     d_host = argparse.SUPPRESS if suppress_defaults else os.environ.get("MUOS_LAB_HOST")
-    d_user = argparse.SUPPRESS if suppress_defaults else "root"
+    d_user = argparse.SUPPRESS if suppress_defaults else (os.environ.get("MUOS_LAB_USER") or "root")
     d_port = argparse.SUPPRESS if suppress_defaults else 22
     d_key = argparse.SUPPRESS if suppress_defaults else None
-    d_prof = argparse.SUPPRESS if suppress_defaults else "rg40xx-h"
+    d_prof = argparse.SUPPRESS if suppress_defaults else (os.environ.get("MUOS_LAB_PROFILE") or "rg40xx-h")
     d_time = argparse.SUPPRESS if suppress_defaults else 30
     parser.add_argument(
         "--host",
@@ -64,6 +64,12 @@ def _common_parser(*, suppress_defaults: bool = False) -> argparse.ArgumentParse
     )
     parser.add_argument(
         "--timeout", type=int, default=d_time, help="per-command timeout in seconds"
+    )
+    parser.add_argument(
+        "--skip-version-check",
+        action="store_true",
+        default=argparse.SUPPRESS if suppress_defaults else False,
+        help="skip muOS version vs A/B button mapping check before sending input or running scenarios",
     )
     return parser
 
@@ -82,16 +88,29 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     prof_cmd = sub.add_parser("profiles", parents=[common_sub], help="list built-in device profiles")
-    prof_cmd.add_argument(
+    prof_fmt = prof_cmd.add_mutually_exclusive_group()
+    prof_fmt.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
         help="print built-in profiles as JSON",
     )
+    prof_fmt.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default=None,
+        dest="fmt",
+        help="output format (json is equivalent to --json)",
+    )
     sub.add_parser(
         "doctor",
         parents=[common_sub],
         help="check SSH reachability and device prerequisites",
+    )
+    sub.add_parser(
+        "preflight",
+        parents=[common_sub],
+        help="alias for doctor (check SSH reachability and device prerequisites)",
     )
 
     press = sub.add_parser("press", parents=[common_sub], help="press one logical button")
@@ -112,11 +131,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = sub.add_parser("run", parents=[common_sub], help="run a JSON scenario file")
     run.add_argument("scenario", help="path to scenario JSON")
-    run.add_argument(
+    run_fmt = run.add_mutually_exclusive_group()
+    run_fmt.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
         help="print the full report as JSON",
+    )
+    run_fmt.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default=None,
+        dest="fmt",
+        help="output format (json is equivalent to --json)",
     )
     usb = sub.add_parser("usb-snapshot", parents=[common_sub], help="read USB sysfs state")
     usb.add_argument("--target", required=True, help="expected USB VID:PID, four hex digits each")
@@ -158,6 +185,73 @@ def _read_remote_text(client: SafeSSHClient, path: str) -> str | None:
     return None
 
 
+def _check_profile_firmware_compat(
+    client: SafeSSHClient, profile: DeviceProfile, version: str | None = None
+) -> str | None:
+    """Return a mismatch message when the profile A/B mapping disagrees with muOS."""
+    a_specs = profile.buttons.get("A")
+    b_specs = profile.buttons.get("B")
+    a_code = a_specs[0].code if a_specs else None
+    b_code = b_specs[0].code if b_specs else None
+    alias = {"BTN_A": "BTN_SOUTH", "BTN_B": "BTN_EAST"}
+    a_norm = alias.get(a_code, a_code) if a_code else None
+    b_norm = alias.get(b_code, b_code) if b_code else None
+    legacy = (a_norm, b_norm) == ("BTN_EAST", "BTN_SOUTH")
+    supernova = (a_norm, b_norm) == ("BTN_SOUTH", "BTN_EAST")
+    if version is None:
+        version = _read_remote_text(client, "/opt/muos/config/system/version")
+    if not version:
+        return None
+    match = _VERSION_PREFIX_RE.match(version)
+    if not match:
+        return None
+    prefix = int(match.group(1))
+    is_rg40xx_h = profile.name.lower().startswith("rg40xx-h")
+    if prefix >= 2612 and legacy:
+        if is_rg40xx_h:
+            return (
+                f"device reports muOS {version} (prefix {prefix}); "
+                "A/B mapping: --profile rg40xx-h-supernova-2612 "
+                "(or pass --skip-version-check to override)"
+            )
+        return (
+            f"device reports muOS {version} (prefix {prefix}); "
+            "use a custom profile with A=BTN_SOUTH, B=BTN_EAST "
+            "(or pass --skip-version-check to override)"
+        )
+    if prefix in (2601, 2606) and supernova:
+
+        if is_rg40xx_h:
+            return (
+                f"device reports muOS {version} (prefix {prefix}); "
+                "legacy A/B mapping: --profile rg40xx-h-andromeda-2606 "
+                "or --profile rg40xx-h (pass --skip-version-check to override)"
+            )
+        return (
+            f"device reports muOS {version} (prefix {prefix}); "
+            "legacy A/B mapping: use a custom profile with A=BTN_EAST, B=BTN_SOUTH "
+            "(or pass --skip-version-check to override)"
+        )
+    return None
+
+
+def _guard_firmware_compat(client: SafeSSHClient, profile: DeviceProfile) -> int | None:
+    """Check firmware compat; returns EXIT_FAILURE on mismatch, None to proceed."""
+    version = _read_remote_text(client, "/opt/muos/config/system/version")
+    if not version:
+        print("warning: muOS version unknown; A/B mapping check skipped", file=sys.stderr)
+        return None
+    match = _VERSION_PREFIX_RE.match(version)
+    if not match:
+        print("warning: muOS version unknown; A/B mapping check skipped", file=sys.stderr)
+        return None
+    mismatch = _check_profile_firmware_compat(client, profile, version=version)
+    if mismatch:
+        print(f"error: {mismatch}", file=sys.stderr)
+        return EXIT_FAILURE
+    return None
+
+
 def _parse_fb0_holders(stdout: str) -> dict[str, str]:
     """Parse ``pid:comm`` lines into a pid -> comm mapping (pid-keyed)."""
     holders: dict[str, str] = {}
@@ -172,7 +266,8 @@ def _parse_fb0_holders(stdout: str) -> dict[str, str]:
 
 
 def cmd_profiles(args: argparse.Namespace) -> int:
-    if getattr(args, "as_json", False):
+    as_json = bool(getattr(args, "as_json", False) or getattr(args, "fmt", None) == "json")
+    if as_json:
         payload = [
             {
                 "name": profile.name,
@@ -236,22 +331,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             print(f"[ ok ] muOS version: {version}")
         if board:
             print(f"[ ok ] board: {board}")
-        if version:
-            match = _VERSION_PREFIX_RE.match(version)
-            if match:
-                prefix = int(match.group(1))
-                if prefix >= 2612 and profile.name == "rg40xx-h":
-                    failures += 1
-                    print(
-                        f"[FAIL] device reports muOS {version} (prefix {prefix}); "
-                        "A/B mapping needs --profile rg40xx-h-supernova-2612"
-                    )
-                elif prefix in (2601, 2606) and profile.name == "rg40xx-h-supernova-2612":
-                    failures += 1
-                    print(
-                        f"[FAIL] device reports muOS {version} (prefix {prefix}); "
-                        "legacy A/B mapping needs --profile rg40xx-h"
-                    )
+        if getattr(args, "skip_version_check", False):
+            print("[WARN] version/profile check skipped (--skip-version-check)")
+        else:
+            mismatch = _check_profile_firmware_compat(client, profile, version=version or "")
+            if mismatch:
+                failures += 1
+                print(f"[FAIL] {mismatch}")
 
         fb = client.run(_FB0_HOLDERS_SH)
         if fb.exit_code in (124, 255):
@@ -292,7 +378,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def cmd_press(args: argparse.Namespace) -> int:
     try:
         profile = _resolve_profile(args.profile)
+        profile.resolve_button(args.button)
         client = _client_from_args(args)
+        if not getattr(args, "skip_version_check", False):
+            rc = _guard_firmware_compat(client, profile)
+            if rc is not None:
+                return rc
         result = client.send_evemu_sequence(profile, [args.button])
     except (KeyError, ValueError, OSError, json.JSONDecodeError) as exc:
         return _fail(str(exc))
@@ -309,7 +400,12 @@ def cmd_press(args: argparse.Namespace) -> int:
 def cmd_combo(args: argparse.Namespace) -> int:
     try:
         profile = _resolve_profile(args.profile)
+        [profile.resolve_button(b) for b in args.buttons]
         client = _client_from_args(args)
+        if not getattr(args, "skip_version_check", False):
+            rc = _guard_firmware_compat(client, profile)
+            if rc is not None:
+                return rc
         result = client.send_evemu_sequence(profile, [args.buttons])
     except (KeyError, ValueError, OSError, json.JSONDecodeError) as exc:
         return _fail(str(exc))
@@ -346,6 +442,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     except (KeyError, ValueError, OSError, json.JSONDecodeError) as exc:
         return _fail(str(exc))
 
+    if not getattr(args, "skip_version_check", False):
+        try:
+            rc = _guard_firmware_compat(client, profile)
+            if rc is not None:
+                return rc
+        except SSHError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_FAILURE
+
     output_dir = Path(scenario["output_dir"]) if scenario.get("output_dir") else None
     runner = ScenarioRunner(client, profile, output_dir=output_dir)
     try:
@@ -354,7 +459,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         if output_dir is not None:
             runner.cleanup()
 
-    if args.as_json:
+    as_json = bool(getattr(args, "as_json", False) or getattr(args, "fmt", None) == "json")
+    if as_json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
         print(
@@ -381,6 +487,7 @@ _HANDLERS = {
     "usb-snapshot": cmd_usb_snapshot,
     "profiles": cmd_profiles,
     "doctor": cmd_doctor,
+    "preflight": cmd_doctor,
     "press": cmd_press,
     "combo": cmd_combo,
     "screenshot": cmd_screenshot,
