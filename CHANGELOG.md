@@ -2,7 +2,22 @@
 
 All notable changes to `muos-device-lab` are documented in this file.
 
-## [0.2.1], 2026-12-30
+## [Unreleased]
+
+### Added
+- Built-in device profile `rg40xx-h-andromeda-2606` (A maps to BTN_EAST, B maps to BTN_SOUTH) for muOS 2601/2606 Andromeda.
+- `preflight` as an alias for `doctor`.
+- `MUOS_LAB_PROFILE` and `MUOS_LAB_USER` environment variables for the device profile and SSH user.
+- `--format json` as an alias for `--json`.
+- `docs/usb.md` with a full `usb-snapshot` walkthrough (charging disconnection, labeled phases, status meanings, and the boundary vs `muos-observer`).
+- `README.ru.md` with Russian documentation.
+
+### Changed
+- `press`, `combo`, and `run` now read `/opt/muos/config/system/version` and refuse on an A/B mapping mismatch unless `--skip-version-check` is passed.
+- `preflight` and `doctor` now check the A/B button mapping declared by the selected profile instead of only hardcoded `rg40xx-h` profile names, so `rg35xx-plus` and custom profiles with legacy mappings fail on 2612 and newer without `--skip-version-check`.
+- Documentation safety and onboarding rewrite: new "What it touches" and "Trust boundary" framing, prerequisites with `known_hosts` population, exit codes table, firmware/profile mapping table, and example scenario preconditions and side effects.
+
+## [0.2.1] - 2026-12-30
 
 ### Added
 - `wait_for` step type: polls a command with the same expectations as `assert_cmd` (`exit_code`, `stdout_regex`, `stdout_not_regex`, `stdout_limit`) until the expectations pass or the deadline expires, with configurable `timeout` (0.1 to 120.0) and `interval` (0.05 to 10.0) (#13).
@@ -18,7 +33,7 @@ All notable changes to `muos-device-lab` are documented in this file.
 - Screenshot steps report the persistent `output_dir` copy path in the report when an output dir is configured (#13).
 - `menu-smoke.json`, `explore-navigation.json`, and `retroarch-launch-exit.json` start with `ensure_awake` and replace fixed sleeps with `wait_for` wherever process transitions are expected (#13).
 
-## [0.2.0], 2026-12-30
+## [0.2.0] - 2026-12-30
 
 ### Added
 - Built-in device profile `rg40xx-h-supernova-2612`. A maps to BTN_SOUTH and B maps to BTN_EAST. The legacy A/B mapping in `rg40xx-h` remains unchanged.
@@ -33,7 +48,7 @@ All notable changes to `muos-device-lab` are documented in this file.
 ### Fixed
 - `SafeSSHClient.capture_screenshot()` now removes temporary remote `.png.state` files alongside screenshots on both success and failure.
 
-## [0.1.1], 2026-12-14
+## [0.1.1] - 2026-12-14
 
 ### Fixed
 - Fixed `argparse` subparsers overwriting root-level flags (`muos-device-lab --host X press A`) by suppressing subparser defaults.
@@ -42,7 +57,7 @@ All notable changes to `muos-device-lab` are documented in this file.
 - Fixed 3-part `EV_KEY:CODE:1` button specs to always emit a paired release event (`0`).
 - Hardened PNG IHDR length checks, caught `re.error`/`TypeError`/`AttributeError`/`struct.error` in scenario steps, and ensured `cmd_run` cleans up temporary workdirs when `output_dir` is set.
 
-## [0.1.0], 2026-12-14
+## [0.1.0] - 2026-12-14
 
 ### Added
 - Built-in device profiles (`rg40xx-h` hardware-verified on muOS 2606.0 Andromeda, plus `rg35xx-plus` template) and custom JSON profile loader.

@@ -869,3 +869,222 @@ def test_usb_collector_reads_only_allowlisted_attributes(tmp_path: Path) -> None
     result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True)  # noqa: S603
     report = usb_snapshot(FakeSSHClient(cmd_stdout=result.stdout), "1234:abcd", "after")
     assert report["status"] == "not_enumerated"
+
+
+def test_andromeda_profile_alias_matches_legacy() -> None:
+    legacy = get_profile("rg40xx-h")
+    andromeda = get_profile("rg40xx-h-andromeda-2606")
+    assert andromeda.name == "rg40xx-h-andromeda-2606"
+    assert andromeda.resolve_button("A") == legacy.resolve_button("A")
+    assert andromeda.resolve_button("B") == legacy.resolve_button("B")
+    assert andromeda.resolve_button("UP") == legacy.resolve_button("UP")
+    assert andromeda.resolve_button("A")[0].code == "BTN_EAST"
+    assert andromeda.resolve_button("B")[0].code == "BTN_SOUTH"
+
+
+def test_press_combo_run_refuse_firmware_mismatch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = _DoctorClient(version="2612.0")
+    monkeypatch.setattr(cli, "_client_from_args", lambda args: client)
+    scenario = tmp_path / "tiny.json"
+    scenario.write_text(
+        json.dumps({"name": "tiny", "steps": [{"type": "press", "button": "A"}]}),
+        encoding="utf-8",
+    )
+
+    for profile_name in ("rg40xx-h", "rg35xx-plus"):
+        rc = cli.cmd_press(
+            argparse.Namespace(profile=profile_name, button="A", skip_version_check=False)
+        )
+        assert rc == cli.EXIT_FAILURE
+        rc = cli.cmd_combo(
+            argparse.Namespace(profile=profile_name, buttons=["A", "B"], skip_version_check=False)
+        )
+        assert rc == cli.EXIT_FAILURE
+        rc = cli.cmd_run(
+            argparse.Namespace(
+                profile=profile_name,
+                scenario=str(scenario),
+                as_json=False,
+                skip_version_check=False,
+            )
+        )
+        assert rc == cli.EXIT_FAILURE
+
+    err = capsys.readouterr().err
+    assert err.count("rg40xx-h-supernova-2612") == 3
+    assert err.count("custom profile with A=BTN_SOUTH, B=BTN_EAST") == 3
+    assert not [c for c in client.calls if isinstance(c, list) and c and c[0] == "evemu"]
+
+    rc = cli.cmd_press(argparse.Namespace(profile="rg40xx-h", button="A", skip_version_check=True))
+    assert rc == cli.EXIT_OK
+    rc = cli.cmd_combo(
+        argparse.Namespace(profile="rg40xx-h", buttons=["A", "B"], skip_version_check=True)
+    )
+    assert rc == cli.EXIT_OK
+    rc = cli.cmd_run(
+        argparse.Namespace(
+            profile="rg40xx-h", scenario=str(scenario), as_json=False, skip_version_check=True
+        )
+    )
+    assert rc == cli.EXIT_OK
+    assert any(isinstance(c, list) and c and c[0] == "evemu" for c in client.calls)
+
+
+def test_preflight_alias_and_env_profile_and_format_json(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = cli.build_parser().parse_args(["preflight"])
+    assert args.command == "preflight"
+    assert cli._HANDLERS["preflight"] is cli.cmd_doctor
+    assert cli._HANDLERS["doctor"] is cli.cmd_doctor
+
+    monkeypatch.setenv("MUOS_LAB_PROFILE", "rg40xx-h-supernova-2612")
+    args = cli.build_parser().parse_args(["preflight"])
+    assert args.profile == "rg40xx-h-supernova-2612"
+
+    rc = main(["profiles", "--format", "json"])
+    assert rc == cli.EXIT_OK
+    payload = json.loads(capsys.readouterr().out)
+    assert "rg40xx-h-andromeda-2606" in {item["name"] for item in payload}
+
+
+def test_doctor_skip_version_check_and_no_double_read(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = _DoctorClient(version="2612.0")
+    monkeypatch.setattr(cli, "_client_from_args", lambda args: client)
+    rc = cli.cmd_doctor(
+        argparse.Namespace(profile="rg40xx-h", skip_version_check=True)
+    )
+    assert rc == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "version/profile check skipped" in out
+    version_reads = [
+        c for c in client.calls
+        if isinstance(c, list) and len(c) >= 2 and c[0] == "cat"
+        and c[1] == "/opt/muos/config/system/version"
+    ]
+    assert len(version_reads) == 1
+
+
+def test_supernova_on_2606_refused_and_btn_aliases_normalized(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = _DoctorClient(version="2606.0")
+    monkeypatch.setattr(cli, "_client_from_args", lambda args: client)
+    scenario = tmp_path / "tiny.json"
+    scenario.write_text(
+        json.dumps({"name": "tiny", "steps": [{"type": "press", "button": "A"}]}),
+        encoding="utf-8",
+    )
+
+    for cmd_fn, ns in [
+        (cli.cmd_press, argparse.Namespace(
+            profile="rg40xx-h-supernova-2612", button="A", skip_version_check=False,
+        )),
+        (cli.cmd_combo, argparse.Namespace(
+            profile="rg40xx-h-supernova-2612", buttons=["A", "B"], skip_version_check=False,
+        )),
+        (cli.cmd_run, argparse.Namespace(
+            profile="rg40xx-h-supernova-2612", scenario=str(scenario),
+            as_json=False, skip_version_check=False,
+        )),
+    ]:
+        rc = cmd_fn(ns)
+        assert rc == cli.EXIT_FAILURE
+
+    err = capsys.readouterr().err
+    assert "legacy A/B mapping" in err
+    assert "rg40xx-h-andromeda-2606" in err
+
+    # BTN_B/BTN_A aliases normalize to BTN_EAST/BTN_SOUTH (legacy) on 2612.0
+    class _FakeSpec:
+        def __init__(self, code: str) -> None:
+            self.code = code
+
+    class _FakeProfile:
+        name = "custom-alias"
+        input_device = "/dev/input/event0"
+        screen_cmd = "/usr/bin/screen.sh"
+        resolution = (480, 320)
+        buttons = {"A": [_FakeSpec("BTN_B")], "B": [_FakeSpec("BTN_A")]}
+
+        def resolve_button(self, name: str) -> list:
+            return self.buttons[name]
+
+    monkeypatch.setattr(cli, "_resolve_profile", lambda _v: _FakeProfile())
+    client2 = _DoctorClient(version="2612.0")
+    monkeypatch.setattr(cli, "_client_from_args", lambda _args: client2)
+    rc = cli.cmd_press(
+        argparse.Namespace(profile="custom-alias", button="A", skip_version_check=False)
+    )
+    assert rc == cli.EXIT_FAILURE
+    err = capsys.readouterr().err
+    assert "custom profile with A=BTN_SOUTH, B=BTN_EAST" in err
+
+
+def test_invalid_button_fails_before_ssh(monkeypatch: pytest.MonkeyPatch) -> None:
+    call_count = 0
+
+    def _tracking(args: argparse.Namespace) -> object:
+        nonlocal call_count
+        call_count += 1
+        return _DoctorClient(version="2612.0")
+
+    monkeypatch.setattr(cli, "_client_from_args", _tracking)
+
+    rc = cli.cmd_press(
+        argparse.Namespace(profile="rg40xx-h", button="NOPE", skip_version_check=False)
+    )
+    assert rc == cli.EXIT_USAGE
+    assert call_count == 0
+
+    rc = cli.cmd_combo(
+        argparse.Namespace(profile="rg40xx-h", buttons=["NOPE"], skip_version_check=False)
+    )
+    assert rc == cli.EXIT_USAGE
+    assert call_count == 0
+
+
+def test_unknown_version_warns_and_proceeds(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for version in ("unknown", ""):
+        client = _DoctorClient(version=version)
+        monkeypatch.setattr(cli, "_client_from_args", lambda _args, c=client: c)
+
+        rc = cli.cmd_press(
+            argparse.Namespace(profile="rg40xx-h", button="A", skip_version_check=False)
+        )
+        assert rc == cli.EXIT_OK
+        err = capsys.readouterr().err
+        assert "muOS version unknown" in err
+        assert "A/B mapping check skipped" in err
+
+
+def test_env_user_and_format_mutual_exclusion(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("MUOS_LAB_USER", "testuser")
+    args = cli.build_parser().parse_args(["profiles"])
+    assert args.user == "testuser"
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["profiles", "--json", "--format", "text"])
+    assert exc_info.value.code == 2
+
+    monkeypatch.delenv("MUOS_LAB_USER")
+    client = _DoctorClient(version="2612.0")
+    monkeypatch.setattr(cli, "_client_from_args", lambda _args: client)
+    scenario = tmp_path / "tiny.json"
+    scenario.write_text(
+        json.dumps({"name": "tiny", "steps": [{"type": "press", "button": "A"}]}),
+        encoding="utf-8",
+    )
+    rc = cli.main(["run", str(scenario), "--profile", "rg40xx-h-supernova-2612", "--format", "json"])
+    assert rc == cli.EXIT_OK
+    out = capsys.readouterr().out
+    report = json.loads(out)
+    assert report["name"] == "tiny"
